@@ -2217,7 +2217,8 @@ async function trialReadUser(userId, featKey) {
     count:   Math.max(cnt, ids.length, legacyUsed ? 1 : 0),
     ids,
     docEmail: (f.email && f.email.stringValue) || '',
-    createdOnPro: !!(f.createdOnPro && f.createdOnPro.booleanValue)
+    createdOnPro: !!(f.createdOnPro && f.createdOnPro.booleanValue),
+    proApp: !!(f.proApp && f.proApp.booleanValue)
   };
 }
 
@@ -2354,6 +2355,23 @@ function activeRecompute() {
   for (const [uid, list] of byUser) {
     if (list.length <= ACTIVE_LIMIT && list.filter(isRep).length <= REPEAT_LIMIT) continue;
     if ((typeof userIsPro === 'function' ? userIsPro(uid) : null) !== false) continue;   // Pro or unknown: no limit
+    const marked = (typeof userIsProApp === 'function' ? userIsProApp(uid) : null) === true;
+    if (marked) {
+      // User runs the Pro app (marker written at app open): the limit covers OLD Beta alerts too.
+      // Newest alerts stay active, the OLDEST go over the limit; a freed slot re-activates the newest of those. Open trades are never touched.
+      const newestFirst = (x, y) => -byAge(x, y);
+      const locked = list.filter(a => a.setupEntered);
+      const rest = list.filter(a => !a.setupEntered).sort(newestFirst);
+      let room = Math.max(0, ACTIVE_LIMIT - locked.length);
+      const kept = [];
+      for (const a of rest) { if (room > 0) { kept.push(a); room--; } else next.add(a.id); }
+      let rep = 0;
+      for (const a of [...locked, ...kept].sort(newestFirst)) {
+        if (!isRep(a) || a.setupEntered) continue;
+        if (rep >= REPEAT_LIMIT) next.add(a.id); else rep++;
+      }
+      continue;
+    }
     list.sort(byAge);
     let allowed = 0;
     for (const a of list) {
@@ -3876,6 +3894,22 @@ function voiceSeed(text) { return parseInt(require('crypto').createHash('sha256'
 const VOICE_PRO_ENFORCE = process.env.VOICE_PRO_ENFORCE !== '0';
 const planCache = new Map();        // userId -> { pro, at }
 const planFetching = new Set();
+const proAppCache = new Map();      // userId -> { marked, at }
+const proAppFetching = new Set();
+/** Has this account opened the Pro app? (users/{uid}.proApp) true / false / null = unknown yet. Only marked accounts get the limits on OLD Beta alerts. */
+function userIsProApp(uid) {
+  const c = proAppCache.get(uid);
+  if (c && Date.now() - c.at < (c.marked ? 600000 : 60000)) return c.marked;
+  if (!proAppFetching.has(uid)) {
+    proAppFetching.add(uid);
+    trialReadUser(uid, 'indicator')
+      .then(u => proAppCache.set(uid, { marked: !!u.proApp, at: Date.now() }))
+      .catch(e => warn(`proApp lookup failed for ${uid}: ${e.message}`))
+      .finally(() => proAppFetching.delete(uid));
+  }
+  return c ? c.marked : null;
+}
+
 function userIsPro(uid) {
   const c = planCache.get(uid);
   if (c && Date.now() - c.at < (c.pro ? 300000 : 60000)) return c.pro;
