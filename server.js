@@ -2493,7 +2493,7 @@ function trialSweep() {
     for (const [id, d] of trialDecisions) {
       const a = activeAlerts[id]; if (!a || !trialFeatureOf(a)) continue;
       const pro = userIsPro(a.userId);
-      if (pro !== null && d.pro !== pro) trialDecisions.delete(id);
+      if (pro !== null && d.pro !== pro) { trialDecisions.delete(id); dailyDenied.delete(id); }
     }
   }
   try { activeRecompute(); } catch (e) { warn(`activeRecompute: ${e.message}`); }
@@ -4000,7 +4000,7 @@ function userIsProApp(uid) {
 
 function userIsPro(uid) {
   const c = planCache.get(uid);
-  if (c && Date.now() - c.at < (c.pro ? 300000 : 60000)) return c.pro;
+  if (c && Date.now() - c.at < 15000) return c.pro;   // short: a plan change (Pro <-> free) must reach alerts within seconds
   if (!planFetching.has(uid)) {
     planFetching.add(uid);
     readPlanPro(uid)
