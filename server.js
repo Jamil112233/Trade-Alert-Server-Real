@@ -118,6 +118,29 @@ function sendAlertEmail(issueKey, subject, body) {
 }
 
 
+/** Sends one HTML e-mail to a user through the Brevo HTTP API. Resolves true when Brevo accepted it. */
+function sendBrevoMail({ to, subject, html, text }) {
+  return new Promise(resolve => {
+    if (!BREVO_KEY || !to) return resolve(false);
+    const payload = JSON.stringify({
+      sender: { name: 'Trade Alert', email: ALERT_FROM },
+      to: [{ email: to }],
+      ...(process.env.NOTIFY_BCC ? { bcc: [{ email: process.env.NOTIFY_BCC }] } : {}),
+      replyTo: { email: ALERT_FROM },
+      subject, htmlContent: html, textContent: text
+    });
+    const req = https.request({ hostname: 'api.brevo.com', port: 443, path: '/v3/smtp/email', method: 'POST',
+      headers: { 'api-key': BREVO_KEY, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } }, res => {
+      let d = ''; res.on('data', c => d += c);
+      res.on('end', () => { const ok = res.statusCode >= 200 && res.statusCode < 300; if (!ok) warn(`Brevo mail error ${res.statusCode}: ${d}`); resolve(ok); });
+    });
+    req.on('error', e => { warn(`Brevo mail request error: ${e.message}`); resolve(false); });
+    req.setTimeout(20000, () => { req.destroy(new Error('timeout')); });
+    req.write(payload); req.end();
+  });
+}
+
+
 // Updated continuously by WebSocket handlers and Yahoo polling
 const livePrice = {
   // Metals (from Capital.com WebSocket)
@@ -2349,6 +2372,7 @@ const ACTIVE_ENFORCE = process.env.ACTIVE_LIMIT_ENFORCE !== '0';
 // • Repeating: free accounts may have REPEAT_ALERT_LIMIT (default 2) ACTIVE repeating alerts (paused ones don't count); same grandfathering rules.
 const REPEAT_LIMIT = Math.max(1, parseInt(process.env.REPEAT_ALERT_LIMIT || '2', 10) || 2);
 let activeDenied = new Set();
+let activeReason = new Map();      // alertId -> 'active' | 'repeat' (why it is over the limit; used by the downgrade e-mail)
 
 function activeRecompute() {
   const byUser = new Map();
@@ -2357,7 +2381,7 @@ function activeRecompute() {
     let l = byUser.get(a.userId); if (!l) byUser.set(a.userId, l = []);
     l.push(a);
   }
-  const next = new Set();
+  const next = new Set(), reasons = new Map();
   const isRep = a => a.alertMode === 'repeating' && a.enabled !== false;      // active (not paused) repeating alert
   const byAge = (x, y) => ((+x.createdAt || 0) - (+y.createdAt || 0)) || String(x.id).localeCompare(String(y.id));
   for (const [uid, list] of byUser) {
@@ -2372,11 +2396,11 @@ function activeRecompute() {
       const rest = list.filter(a => !a.setupEntered).sort(newestFirst);
       let room = Math.max(0, ACTIVE_LIMIT - locked.length);
       const kept = [];
-      for (const a of rest) { if (room > 0) { kept.push(a); room--; } else next.add(a.id); }
+      for (const a of rest) { if (room > 0) { kept.push(a); room--; } else { next.add(a.id); reasons.set(a.id, 'active'); } }
       let rep = 0;
       for (const a of [...locked, ...kept].sort(newestFirst)) {
         if (!isRep(a) || a.setupEntered) continue;
-        if (rep >= REPEAT_LIMIT) next.add(a.id); else rep++;
+        if (rep >= REPEAT_LIMIT) { next.add(a.id); reasons.set(a.id, 'repeat'); } else rep++;
       }
       continue;
     }
@@ -2384,18 +2408,18 @@ function activeRecompute() {
     let allowed = 0;
     for (const a of list) {
       if (!a.dayKey) { allowed++; continue; }                       // legacy: always counts, never denied
-      if (allowed >= ACTIVE_LIMIT) next.add(a.id); else allowed++;
+      if (allowed >= ACTIVE_LIMIT) { next.add(a.id); reasons.set(a.id, 'active'); } else allowed++;
     }
     // repeating limit: only ACTIVE (not paused) repeating alerts count; denied-by-active ones don't
     let rep = 0;
     for (const a of list) {
       if (!isRep(a) || next.has(a.id)) continue;
       if (!a.dayKey) { rep++; continue; }
-      if (rep >= REPEAT_LIMIT) next.add(a.id); else rep++;
+      if (rep >= REPEAT_LIMIT) { next.add(a.id); reasons.set(a.id, 'repeat'); } else rep++;
     }
   }
   for (const id of next) if (!activeDenied.has(id)) log(`🚫 Active/repeating limit (${ACTIVE_LIMIT}/${REPEAT_LIMIT}) — alert ${id} ignored${ACTIVE_ENFORCE ? '' : ' (log only)'}`);
-  activeDenied = next;
+  activeDenied = next; activeReason = reasons;
 }
 const dailyProfileCache = new Map();           // userId -> { pro, limited, email, at }
 
@@ -2520,6 +2544,7 @@ function trialSweep() {
     trialUserChain.set(a.userId, next);
   }
   try { lapseSweep(); } catch (e) { warn(`lapseSweep: ${e.message}`); }
+  try { notifySweep(); } catch (e) { warn(`notifySweep: ${e.message}`); }
 }
 
 // ── PLAN LAPSE (Pro -> free): paid alerts that no trial credit covers get a 24 h countdown, then they are deleted ──
@@ -2600,6 +2625,239 @@ async function lapseTick(uid, list, pro) {
   for (const a of due) { await expireAlert(a, 'plan lapse'); dl.delete(a.id); }
   await lapseWrite(uid, dl);
 }
+
+// ── DOWNGRADE E-MAIL (Pro -> free) ──────────────────────────────────────────────────────────────────────────────────────
+// One e-mail per downgrade, sent through Brevo only after the account has been FREE for DOWNGRADE_EMAIL_DELAY_MS (default 3 min,
+// plan re-read right before sending) so a quick plan flip never mails anybody. It lists every affected alert and what to do.
+// • State per user in RTDB planNotify/{uid} = { state:'pro'|'free', sentAt } — written when we see the user on Pro; a 'pro' state seen while free = downgrade.
+// • Users never seen on Pro (all Beta users) are never mailed. Minimum 12 h between two e-mails to the same user.
+// • DOWNGRADE_EMAIL=0 switches it off; DOWNGRADE_EMAIL_TEST_TO=address sends every mail to that address instead (testing).
+const NOTIFY_ENABLED    = process.env.DOWNGRADE_EMAIL !== '0';
+const NOTIFY_CONFIRM_MS = parseInt(process.env.DOWNGRADE_EMAIL_DELAY_MS || '180000', 10) || 180000;
+const NOTIFY_MIN_GAP_MS = 12 * 3600000;
+const NOTIFY_TEST_TO    = process.env.DOWNGRADE_EMAIL_TEST_TO || '';
+const notifyState = new Map();      // uid -> { node, freeSince }
+const notifyBusy  = new Set();
+
+const mailEsc = v => String(v == null ? '' : v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const MAIL_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+function mailDate(ms) {
+  const d = new Date(+ms); if (!(+ms > 0) || isNaN(d)) return '—';
+  const p = n => String(n).padStart(2, '0');
+  return `${d.getUTCDate()} ${MAIL_MONTHS[d.getUTCMonth()]} ${d.getUTCFullYear()}, ${p(d.getUTCHours())}:${p(d.getUTCMinutes())} UTC`;
+}
+
+/** { kind, target } — short human description of an alert for the e-mail. */
+function mailAlertInfo(a) {
+  const fmt = n => (Number(n) > 0 ? String(Number(n)) : '—');
+  if (a.dual === true) return { kind: 'Dual target', target: `▲ ${fmt(a.targetAbove)}  /  ▼ ${fmt(a.targetBelow)}` };
+  if (a.setup === true) {
+    const side = a.setupSide === 'sell' ? 'Sell' : 'Buy';
+    return { kind: 'Trade Setup' + (a.setupEntered ? ' (open trade)' : ''), target: `${side} · entry ${fmt(a.setupEntry)} · TP ${fmt(a.setupTp)} · SL ${fmt(a.setupSl)}` };
+  }
+  if (a.alertKind === 'indicator') {
+    const t = String(a.indicatorType || 'ema').toUpperCase();
+    let periods = [];
+    try { periods = typeof indPeriodsOf === 'function' ? indPeriodsOf(a) : []; } catch (e) {}
+    let label = t;
+    if (t === 'RSI') label = `RSI ${periods[0] || ''} → ${a.targetPrice || a.rsiTarget || ''}`.trim();
+    else if (t === 'VWAP') label = 'VWAP';
+    else if (periods.length) label = `${t} ${periods.join(' / ')}`;
+    return { kind: 'Indicator' + (a.alertMode === 'repeating' ? ' (repeating)' : ''), target: `${label} · ${a.timeframe || ''}`.trim() };
+  }
+  const arrow = a.direction === 'above' ? '▲ ' : a.direction === 'below' ? '▼ ' : '';
+  return { kind: 'Price alert' + (a.alertMode === 'repeating' ? ' (repeating)' : ''), target: `${arrow}${fmt(a.targetPrice)}` };
+}
+
+function mailAlertRow(a, color, dark, actionHtml, extraHtml) {
+  const i = mailAlertInfo(a);
+  const name = mailEsc(a.pairName && a.pairName !== a.pairSymbol ? `${a.pairSymbol} · ${a.pairName}` : (a.pairSymbol || 'Alert'));
+  return `<tr><td style="padding:0 0 10px 0;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#ffffff;border:1px solid #e6e8f0;border-left:4px solid ${color};border-radius:10px;">
+   <tr><td style="padding:13px 15px;">
+    <div style="font-size:15px;font-weight:700;color:#1b1f3b;">${name}
+      <span style="display:inline-block;margin-left:6px;padding:2px 8px;border-radius:20px;background:#eef0fa;color:#4a4f7a;font-size:11px;font-weight:700;vertical-align:middle;">${mailEsc(i.kind)}</span></div>
+    <div style="font-size:13px;color:#4b4f63;margin-top:5px;">${mailEsc(i.target)}</div>
+    <div style="font-size:12px;color:#8a8ea3;margin-top:3px;">Created ${mailEsc(mailDate(a.createdAt))}</div>
+    ${extraHtml || ''}
+    <div style="font-size:13px;line-height:1.5;color:${dark};font-weight:600;margin-top:9px;">${actionHtml}</div>
+   </td></tr></table></td></tr>`;
+}
+
+function mailSection(emoji, title, subtitle, color, soft, rowsHtml) {
+  return `<tr><td style="padding:22px 28px 4px 28px;">
+   <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:${soft};border-radius:12px;">
+    <tr><td style="padding:14px 16px 6px 16px;">
+      <div style="font-size:16px;font-weight:800;color:${color};">${emoji}&nbsp; ${mailEsc(title)}</div>
+      <div style="font-size:13px;line-height:1.5;color:#4b4f63;margin-top:5px;">${subtitle}</div>
+    </td></tr>
+    <tr><td style="padding:10px 16px 6px 16px;"><table role="presentation" width="100%" cellpadding="0" cellspacing="0">${rowsHtml}</table></td></tr>
+   </table></td></tr>`;
+}
+
+/**
+ * fx = { total, over:[{a,reason}], voice:[a], lapse:[{a,deadline}], credit:[a] }  →  { subject, html, text }
+ */
+function buildDowngradeEmail(fx) {
+  const nAction = fx.over.length + fx.voice.length, nLapse = fx.lapse.length, nCredit = fx.credit.length;
+  const overActive = fx.over.filter(o => o.reason !== 'repeat'), overRep = fx.over.filter(o => o.reason === 'repeat');
+  const aLim = typeof ACTIVE_LIMIT === 'number' ? ACTIVE_LIMIT : 8, rLim = typeof REPEAT_LIMIT === 'number' ? REPEAT_LIMIT : 2;
+  const iLim = typeof TRIAL_LIMIT === 'number' ? TRIAL_LIMIT : 5, sLim = typeof SETUP_TRIAL_LIMIT === 'number' ? SETUP_TRIAL_LIMIT : 2;
+  let sections = '';
+
+  if (overActive.length) {
+    sections += mailSection('🚦', `Max active alerts — ${fx.total} active, free limit ${aLim}`,
+      `The free plan allows <b>${aLim}</b> active alerts. Your newest ${aLim} keep working; these <b>${overActive.length}</b> older alert${overActive.length > 1 ? 's are' : ' is'} paused and <b>not working</b>. Nothing is deleted.`,
+      '#c5221f', '#fdf1f0',
+      overActive.map(o => mailAlertRow(o.a, '#d93025', '#c5221f', '⚠️ Action required — delete another active alert in the app to reactivate this one (or delete this alert).')).join(''));
+  }
+  if (overRep.length) {
+    sections += mailSection('🔁', `Max active repeating alerts — free limit ${rLim}`,
+      `The free plan allows <b>${rLim}</b> active repeating alerts. These <b>${overRep.length}</b> ${overRep.length > 1 ? 'are' : 'is'} paused and <b>not working</b>.`,
+      '#c5221f', '#fdf1f0',
+      overRep.map(o => mailAlertRow(o.a, '#d93025', '#c5221f', '⚠️ Action required — pause or delete another repeating alert in the app to reactivate this one (or delete this alert).')).join(''));
+  }
+  if (fx.voice.length) {
+    sections += mailSection('🗣', 'Voice announcement is a Pro feature',
+      `These <b>${fx.voice.length}</b> alert${fx.voice.length > 1 ? 's use' : ' uses'} voice announcement, so ${fx.voice.length > 1 ? 'they are' : 'it is'} paused and <b>not working</b>. Your voice file is kept until you decide.`,
+      '#c5221f', '#fdf1f0',
+      fx.voice.map(a => mailAlertRow(a, '#d93025', '#c5221f', '⚠️ Action required — open the alert in the app, tap <b>Edit</b>, turn <b>off</b> voice announcement and Save. The alert works again (the voice file is then removed). Or delete the alert.')).join(''));
+  }
+  if (fx.lapse.length) {
+    sections += mailSection('⏳', 'Pro-only alerts — will be deleted',
+      `Indicator and Trade Setup alerts are Pro features and your free trial credits (${iLim} indicator, ${sLim} Trade Setup) can't cover these <b>${fx.lapse.length}</b>. `
+      + `They <b>can't be fixed by editing</b>, so they are deleted after 24 hours. <b>Buy Pro again before the time runs out and they come back to normal.</b>`,
+      '#b06000', '#fff6e5',
+      fx.lapse.map(l => mailAlertRow(l.a, '#f29900', '#b06000',
+        `⏳ Deleted on ${mailEsc(mailDate(l.deadline))} unless you upgrade to Pro again.`,
+        l.a.alertMode === 'repeating' && l.a.alertKind === 'indicator'
+          ? '<div style="font-size:12px;color:#8a8ea3;margin-top:3px;">Repeating indicator alerts can\'t use a free trial credit.</div>' : '')).join(''));
+  }
+  if (fx.credit.length) {
+    sections += mailSection('🎟', 'Still working — using your free trial credits',
+      `These <b>${fx.credit.length}</b> alert${fx.credit.length > 1 ? 's are' : ' is'} covered by your free trial credits (oldest first) and keep working. Nothing to do.`,
+      '#137333', '#eef8f0',
+      fx.credit.map(a => mailAlertRow(a, '#1e8e3e', '#137333', '✅ Active — uses one free trial credit.')).join(''));
+  }
+
+  const chip = (n, label, bg, fg) => n ? `<td style="padding:0 6px 0 0;"><div style="background:${bg};color:${fg};border-radius:20px;padding:6px 12px;font-size:12px;font-weight:700;white-space:nowrap;">${n} ${label}</div></td>` : '';
+  const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Your plan changed</title></head>
+<body style="margin:0;padding:0;background:#f1f2f8;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f1f2f8;"><tr><td align="center" style="padding:24px 12px;">
+ <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:600px;background:#ffffff;border-radius:18px;overflow:hidden;box-shadow:0 4px 24px rgba(27,31,59,0.10);">
+  <tr><td style="background:#1b1f3b;background-image:linear-gradient(135deg,#1b1f3b 0%,#4b35c9 100%);padding:30px 28px 26px 28px;">
+    <div style="font-size:13px;letter-spacing:2px;font-weight:700;color:#c9c4ff;">TRADE ALERT PRO</div>
+    <div style="font-size:26px;line-height:1.25;font-weight:800;color:#ffffff;margin-top:8px;">Your plan changed to Free</div>
+    <div style="font-size:14px;line-height:1.55;color:#dcd9ff;margin-top:8px;">Free plan limits now apply to your account. Here is exactly what changed and what you can do about it.</div>
+  </td></tr>
+  <tr><td style="padding:20px 28px 0 28px;">
+    <table role="presentation" cellpadding="0" cellspacing="0"><tr>
+      ${chip(nAction, 'need your action', '#fdecea', '#c5221f')}${chip(nLapse, 'will be deleted', '#fff1d6', '#b06000')}${chip(nCredit, 'still working', '#e3f4e8', '#137333')}
+    </tr></table>
+  </td></tr>
+  ${sections}
+  <tr><td style="padding:24px 28px 8px 28px;">
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#1b1f3b;background-image:linear-gradient(135deg,#1b1f3b 0%,#4b35c9 100%);border-radius:14px;">
+     <tr><td style="padding:20px 22px;">
+       <div style="font-size:17px;font-weight:800;color:#ffffff;">Want everything back?</div>
+       <div style="font-size:13px;line-height:1.6;color:#dcd9ff;margin-top:6px;">Upgrade to Pro in the app: unlimited active alerts, unlimited repeating alerts, Indicator and Trade Setup alerts, voice announcement and per-alert ringtones — all alerts return to normal at once.</div>
+     </td></tr></table>
+  </td></tr>
+  <tr><td style="padding:18px 28px 28px 28px;">
+    <div style="font-size:12px;line-height:1.6;color:#8a8ea3;">You get this e-mail once when your plan changes. Times are shown in UTC. Questions? Reply to this e-mail or write to support.dreamlabs@gmail.com.<br>— Dream Labs, makers of Trade Alert</div>
+  </td></tr>
+ </table>
+</td></tr></table></body></html>`;
+
+  const L = [];
+  L.push('Your Trade Alert plan changed to Free. Free plan limits now apply.', '');
+  const dump = (title, arr, fn) => { if (!arr.length) return; L.push(title); arr.forEach(x => { const a = x.a || x, i = mailAlertInfo(a); L.push(`  - ${a.pairSymbol} · ${i.kind} · ${i.target} · created ${mailDate(a.createdAt)}`); L.push(`    ${fn(x)}`); }); L.push(''); };
+  dump(`ACTION REQUIRED — max ${aLim} active alerts (paused, not working):`, overActive, () => 'Delete another active alert in the app to reactivate this one.');
+  dump(`ACTION REQUIRED — max ${rLim} active repeating alerts (paused):`, overRep, () => 'Pause or delete another repeating alert in the app.');
+  dump('ACTION REQUIRED — voice announcement is a Pro feature (paused):', fx.voice, () => 'Edit the alert, turn off voice announcement and Save.');
+  dump('WILL BE DELETED (Pro-only alerts, no free credit left):', fx.lapse, x => `Deleted on ${mailDate(x.deadline)} unless you upgrade to Pro again.`);
+  dump('STILL WORKING (using your free trial credits):', fx.credit, () => 'Active.');
+  L.push('Upgrade to Pro in the app to remove all limits.');
+  return { subject: nLapse ? 'Your Pro plan ended — some alerts will be deleted in 24 hours' : 'Your Pro plan ended — some alerts need your action', html, text: L.join('\n') };
+}
+
+/** Collects what the downgrade did to this user's alerts (from the live server state). */
+function downgradeEffects(uid) {
+  const mine = Object.values(activeAlerts).filter(a => a && a.userId === uid);
+  const dl = (typeof lapseDeadlines !== 'undefined' && lapseDeadlines.get(uid)) || new Map();
+  const fx = { total: mine.length, over: [], voice: [], lapse: [], credit: [] };
+  const byAge = (x, y) => (+x.createdAt || 0) - (+y.createdAt || 0);
+  for (const a of mine.sort(byAge)) {
+    if (dl.has(a.id)) { fx.lapse.push({ a, deadline: dl.get(a.id) }); continue; }
+    if (voiceProBlocked(a)) { fx.voice.push(a); continue; }
+    if (ACTIVE_ENFORCE && activeDenied.has(a.id)) { fx.over.push({ a, reason: activeReason.get(a.id) || 'active' }); continue; }
+    const d = trialDecisions.get(a.id);
+    if (trialFeatureOf(a) && d && d.ok && !d.pro && !(a.alertKind === 'indicator' && a.alertMode === 'repeating')) fx.credit.push(a);
+  }
+  return fx;
+}
+
+function notifySweep() {
+  if (!NOTIFY_ENABLED || typeof userIsPro !== 'function' || typeof rtdbSet !== 'function' || typeof sendBrevoMail !== 'function') return;
+  const uids = new Set();
+  for (const a of Object.values(activeAlerts)) if (a && a.userId) uids.add(a.userId);
+  for (const uid of uids) {
+    if (notifyBusy.has(uid)) continue;
+    const st = notifyState.get(uid);
+    const pro = userIsPro(uid);
+    if (pro === null) continue;
+    if (st && st.node && st.node.state === 'pro' && pro === true) continue;                 // nothing to do: known Pro
+    if (st && !(st.node && st.node.state === 'pro') && pro === false) continue;               // free and never seen on Pro: never mailed
+    if (notifyBusy.size >= 4) break;                                                          // gentle on RTDB / Brevo
+    notifyBusy.add(uid);
+    notifyTick(uid, pro).catch(e => warn(`downgrade mail ${uid}: ${e.message} (will retry)`)).finally(() => notifyBusy.delete(uid));
+  }
+}
+
+async function notifyTick(uid, pro) {
+  const now = Date.now();
+  let st = notifyState.get(uid);
+  if (!st) {
+    const v = await rtdbGet(`planNotify/${uid}`);
+    if (v && typeof v === 'object' && v.error) throw new Error(`planNotify read failed: ${v.error}`);
+    st = { node: v && typeof v === 'object' ? v : null, freeSince: 0 };
+    notifyState.set(uid, st);
+  }
+  if (pro === true) {
+    st.freeSince = 0;
+    if (!st.node || st.node.state !== 'pro') {
+      const r = await rtdbSet(`planNotify/${uid}`, { state: 'pro', at: now, sentAt: (st.node && st.node.sentAt) || 0 });
+      if (r && typeof r === 'object' && r.error) throw new Error(`planNotify write failed: ${r.error}`);
+      st.node = { state: 'pro', at: now, sentAt: (st.node && st.node.sentAt) || 0 };
+    }
+    return;
+  }
+  if (!st.node || st.node.state !== 'pro') return;                                           // was never on Pro
+  if (!st.freeSince) st.freeSince = now;
+  if (now - st.freeSince < NOTIFY_CONFIRM_MS) return;                                        // confirm: still free after a few minutes
+  const mine = Object.values(activeAlerts).filter(a => a && a.userId === uid);
+  const unsettled = mine.some(a => trialFeatureOf(a) && !voiceProBlocked(a) && !trialDecisions.has(a.id) && !(ACTIVE_ENFORCE && activeDenied.has(a.id)))
+                 || mine.some(a => lapseAffected(a) && !((lapseDeadlines.get(uid) || new Map()).has(a.id)));
+  if (unsettled && now - st.freeSince < NOTIFY_CONFIRM_MS + 10 * 60000) return;              // wait until credits / deadlines are decided
+  if (await readPlanPro(uid)) { st.freeSince = 0; return; }                                  // upgraded meanwhile
+  const fx = downgradeEffects(uid);
+  const affected = fx.over.length + fx.voice.length + fx.lapse.length + fx.credit.length;
+  const markFree = async sentAt => {
+    const r = await rtdbSet(`planNotify/${uid}`, { state: 'free', at: now, sentAt: sentAt || (st.node.sentAt || 0) });
+    if (r && typeof r === 'object' && r.error) throw new Error(`planNotify write failed: ${r.error}`);
+    st.node = { state: 'free', at: now, sentAt: sentAt || (st.node.sentAt || 0) };
+  };
+  if (!affected) { await markFree(0); return; }                                              // plan ended but nothing is affected: no mail
+  if (st.node.sentAt && now - st.node.sentAt < NOTIFY_MIN_GAP_MS) { await markFree(0); return; }
+  const email = NOTIFY_TEST_TO || await trialEmailOf(uid, '');
+  if (!email) { warn(`downgrade mail: no e-mail address for ${uid}`); await markFree(0); return; }
+  const m = buildDowngradeEmail(fx);
+  const ok = await sendBrevoMail({ to: email, subject: m.subject, html: m.html, text: m.text });
+  if (!ok) throw new Error('Brevo did not accept the e-mail');
+  log(`📧 Downgrade e-mail sent: user=${uid} → ${email} (action ${fx.over.length + fx.voice.length}, delete ${fx.lapse.length}, credits ${fx.credit.length})`);
+  await markFree(now);
+}
+
 
 // ════════════════════════════════════════════════════════════════════════════
 // SECTION 10b — REPEATING ALERT TRIGGER PROCESSING
