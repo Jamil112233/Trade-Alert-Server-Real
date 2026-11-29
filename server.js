@@ -2177,8 +2177,16 @@ const trialDecisions = new Map();   // alertId -> { ok, pro }
 const trialPending   = new Set();   // alertIds being decided right now
 const trialUserChain = new Map();   // userId -> promise (one decision at a time per user: no double claim)
 
+/** Free account + voice announcement (Pro feature) still switched on -> the alert is INACTIVE (voice file kept) until the user turns the voice off or deletes it. */
+function voiceProBlocked(a) {
+  if (typeof VOICE_PRO_ENFORCE === 'undefined' || !VOICE_PRO_ENFORCE || typeof userIsPro !== 'function') return false;
+  if (!a || !(a.voiceAlarm === true || a.voiceAlarm === 'true') || a.alarm !== true) return false;
+  return userIsPro(String(a.userId)) === false;
+}
+
 /** May this paid-feature alert (indicator / trade setup) be monitored? */
 function trialAllowed(a) {
+  if (voiceProBlocked(a)) return false;
   if (ACTIVE_ENFORCE && activeDenied.has(a.id)) return false;      // over the max-active-alerts limit (free accounts)
   if (DAILY_ENFORCE && dailyDenied.has(a.id)) return false;       // over the daily creation limit (denied alerts are ignored, never deleted)
   if (!TRIAL_ENFORCE) return true;
@@ -2502,6 +2510,7 @@ function trialSweep() {
     const fk = trialFeatureOf(a);
     if (!a || !a.userId || trialDecisions.has(a.id) || trialPending.has(a.id)) continue;
     if (ACTIVE_ENFORCE && activeDenied.has(a.id)) continue;                      // over the active limit: no daily / trial credit spent
+    if (voiceProBlocked(a)) continue;                                            // waiting for the user to switch the voice off: nothing to decide yet
     if (!fk && !dailyIsRecent(a)) continue;                                      // old plain alert: nothing to decide
     trialPending.add(a.id);
     const prev = trialUserChain.get(a.userId) || Promise.resolve();
@@ -4024,7 +4033,6 @@ function userIsPro(uid) {
 
 function voiceEligible(id, a) {
   return !!a && VOICE_SAFE_ID.test(id) && VOICE_SAFE_ID.test(String(a.userId || '')) &&
-         (!VOICE_PRO_ENFORCE || userIsPro(String(a.userId)) !== false) &&
          (a.voiceAlarm === true || a.voiceAlarm === 'true') && a.alarm === true &&
          (a.alertKind === 'indicator'
             ? (typeof indIsValid !== 'function' || indIsValid(a))              // indicator alert the engine can monitor
