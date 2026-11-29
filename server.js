@@ -2517,11 +2517,11 @@ function trialSweep() {
 // • Affected: indicator / trade-setup alerts (open trades too) of a FREE account that are denied (no credit left) or are repeating indicator alerts
 //   (trial alerts are once-only). Credits go to the OLDEST alerts first (decision order), the rest count down.
 // • Deadline per alert: RTDB planLapse/{uid}/{alertId} = epoch ms (server writes, app reads and shows the timer). Upgrading to Pro clears it.
-// • Safe: the plan must read "free" for a minute before a deadline starts, and is read again right before deleting. Unknown = nothing happens.
+// • Safe: the plan must read "free" for 20 s before a deadline starts, and is read again right before deleting. Unknown = nothing happens.
 // • LAPSE_GRACE_HOURS (default 24), LAPSE_DELETE_ENFORCE=0 → deadlines are written but nothing is deleted.
 const LAPSE_GRACE_MS   = Math.max(0.00001, parseFloat(process.env.LAPSE_GRACE_HOURS || '24') || 24) * 3600000;
 const LAPSE_ENFORCE    = process.env.LAPSE_DELETE_ENFORCE !== '0';
-const LAPSE_CONFIRM_MS = 60000;
+const LAPSE_CONFIRM_MS = 20000;
 const lapseDeadlines = new Map();     // uid -> Map(alertId -> deadline)
 const lapseSeen      = new Map();     // uid -> first time seen free with affected alerts
 const lapseBusy      = new Set();
@@ -2549,13 +2549,13 @@ function lapseSweep() {
     if (pro === false && !list.length && !lapseDeadlines.has(uid)) { lapseSeen.delete(uid); lapseProCleared.delete(uid); continue; }
     if (pro === true && lapseProCleared.has(uid)) continue;
     lapseBusy.add(uid);
-    lapseTick(uid, list, pro).catch(e => warn(`lapseTick ${uid}: ${e.message}`)).finally(() => lapseBusy.delete(uid));
+    lapseTick(uid, list, pro).catch(e => { lapseDeadlines.delete(uid); warn(`lapseTick ${uid}: ${e.message} (will retry)`); }).finally(() => lapseBusy.delete(uid));
   }
 }
 
 async function lapseWrite(uid, dl) {
-  if (dl.size) await rtdbSet(`planLapse/${uid}`, Object.fromEntries(dl));
-  else await rtdbDelete(`planLapse/${uid}`);
+  const r = dl.size ? await rtdbSet(`planLapse/${uid}`, Object.fromEntries(dl)) : await rtdbDelete(`planLapse/${uid}`);
+  if (r && typeof r === 'object' && r.error) throw new Error(`planLapse write failed: ${r.error}`);
 }
 
 async function lapseTick(uid, list, pro) {
@@ -3998,16 +3998,27 @@ function userIsProApp(uid) {
   return c ? c.marked : null;
 }
 
+// Plan lookups run at most PLAN_PARALLEL at a time (a restart used to fire 50 reads at once and some failed), failures are logged in one line per minute.
+const PLAN_PARALLEL = 6;
+const planQueue = [];
+let planRunning = 0, planFailN = 0, planFailMsg = '', planFailLogAt = 0;
+function planPump() {
+  while (planRunning < PLAN_PARALLEL && planQueue.length) {
+    const uid = planQueue.shift(); planRunning++;
+    const c = planCache.get(uid);
+    readPlanPro(uid)
+      .then(pro => { const changed = !c || c.pro !== pro; planCache.set(uid, { pro, at: Date.now() }); if (changed) setTimeout(() => { try { voiceReconcile(); } catch (e) {} }, 0); })
+      .catch(e => {
+        planFailN++; planFailMsg = e.message;
+        if (Date.now() - planFailLogAt > 60000) { warn(`plan lookup failed for ${planFailN} lookup(s) (will retry): ${planFailMsg}`); planFailN = 0; planFailLogAt = Date.now(); }
+      })
+      .finally(() => { planRunning--; planFetching.delete(uid); planPump(); });
+  }
+}
 function userIsPro(uid) {
   const c = planCache.get(uid);
   if (c && Date.now() - c.at < 15000) return c.pro;   // short: a plan change (Pro <-> free) must reach alerts within seconds
-  if (!planFetching.has(uid)) {
-    planFetching.add(uid);
-    readPlanPro(uid)
-      .then(pro => { const changed = !c || c.pro !== pro; planCache.set(uid, { pro, at: Date.now() }); if (changed) setTimeout(() => { try { voiceReconcile(); } catch (e) {} }, 0); })
-      .catch(e => warn(`plan lookup failed for ${uid}: ${e.message}`))
-      .finally(() => planFetching.delete(uid));
-  }
+  if (!planFetching.has(uid)) { planFetching.add(uid); planQueue.push(uid); planPump(); }
   return c ? c.pro : null;
 }
 
