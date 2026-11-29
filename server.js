@@ -2038,11 +2038,11 @@ async function expiryDeleteVoices(userId, alertId) {
   }
 }
 
-async function expireAlert(alert) {
+async function expireAlert(alert, reason) {
   const alertId = alert.id, userId = alert.userId;
   if (alert._expiring) return;
   alert._expiring = true;
-  log(`⏰ Alert expired: ${alertDesc(alert)} (${alertId}) user=${userId}`);
+  log(reason ? `🗑️ Alert deleted (${reason}): ${alertDesc(alert)} (${alertId}) user=${userId}` : `⏰ Alert expired: ${alertDesc(alert)} (${alertId}) user=${userId}`);
   delete activeAlerts[alertId];                       // nothing can trigger it from now on
   try { await rtdbDelete(`alerts/${userId}/${alertId}`); } catch (e) { warn(`  Expiry RTDB delete failed: ${e.message}`); }
   try {
@@ -2184,8 +2184,8 @@ function trialAllowed(a) {
   if (!TRIAL_ENFORCE) return true;
   const f = trialFeatureOf(a);
   if (!f) return true;
-  if (f === 'setup' && a.setupEntered) return true;               // an open trade is always watched (TP/SL), whatever happens to the plan
   const d = trialDecisions.get(a.id);
+  if (f === 'setup' && a.setupEntered && !d) return true;         // open trade not decided yet: keep watching TP/SL (a plan lapse is handled by the 24 h countdown)
   if (!d || !d.ok) return false;                                  // undecided yet (≤2 s) or denied
   if (f === 'indicator' && !d.pro && a.alertMode === 'repeating') return false;   // trial indicator alerts must be "once"
   return true;
@@ -2488,13 +2488,21 @@ async function decideAlert(a, fk) {
 function trialSweep() {
   for (const id of trialDecisions.keys()) if (!activeAlerts[id]) trialDecisions.delete(id);   // forget removed alerts
   for (const id of dailyDenied) if (!activeAlerts[id]) dailyDenied.delete(id);
+  // plan changed (Pro -> free or free -> Pro): decide again so the alert follows the NEW plan
+  if (typeof userIsPro === 'function') {
+    for (const [id, d] of trialDecisions) {
+      const a = activeAlerts[id]; if (!a || !trialFeatureOf(a)) continue;
+      const pro = userIsPro(a.userId);
+      if (pro !== null && d.pro !== pro) trialDecisions.delete(id);
+    }
+  }
   try { activeRecompute(); } catch (e) { warn(`activeRecompute: ${e.message}`); }
-  for (const a of Object.values(activeAlerts)) {
+  const ordered = Object.values(activeAlerts).filter(Boolean).sort((x, y) => (+x.createdAt || 0) - (+y.createdAt || 0));   // oldest first: trial credits go to the oldest alerts
+  for (const a of ordered) {
     const fk = trialFeatureOf(a);
     if (!a || !a.userId || trialDecisions.has(a.id) || trialPending.has(a.id)) continue;
     if (ACTIVE_ENFORCE && activeDenied.has(a.id)) continue;                      // over the active limit: no daily / trial credit spent
     if (!fk && !dailyIsRecent(a)) continue;                                      // old plain alert: nothing to decide
-    if (fk === 'setup' && a.setupEntered) continue;                              // open trades are exempt (never need a decision)
     trialPending.add(a.id);
     const prev = trialUserChain.get(a.userId) || Promise.resolve();
     const next = prev.then(() => decideAlert(a, fk))
@@ -2502,6 +2510,86 @@ function trialSweep() {
       .finally(() => { trialPending.delete(a.id); if (trialUserChain.get(a.userId) === next) trialUserChain.delete(a.userId); });
     trialUserChain.set(a.userId, next);
   }
+  try { lapseSweep(); } catch (e) { warn(`lapseSweep: ${e.message}`); }
+}
+
+// ── PLAN LAPSE (Pro -> free): paid alerts that no trial credit covers get a 24 h countdown, then they are deleted ──
+// • Affected: indicator / trade-setup alerts (open trades too) of a FREE account that are denied (no credit left) or are repeating indicator alerts
+//   (trial alerts are once-only). Credits go to the OLDEST alerts first (decision order), the rest count down.
+// • Deadline per alert: RTDB planLapse/{uid}/{alertId} = epoch ms (server writes, app reads and shows the timer). Upgrading to Pro clears it.
+// • Safe: the plan must read "free" for a minute before a deadline starts, and is read again right before deleting. Unknown = nothing happens.
+// • LAPSE_GRACE_HOURS (default 24), LAPSE_DELETE_ENFORCE=0 → deadlines are written but nothing is deleted.
+const LAPSE_GRACE_MS   = Math.max(0.00001, parseFloat(process.env.LAPSE_GRACE_HOURS || '24') || 24) * 3600000;
+const LAPSE_ENFORCE    = process.env.LAPSE_DELETE_ENFORCE !== '0';
+const LAPSE_CONFIRM_MS = 60000;
+const lapseDeadlines = new Map();     // uid -> Map(alertId -> deadline)
+const lapseSeen      = new Map();     // uid -> first time seen free with affected alerts
+const lapseBusy      = new Set();
+const lapseProCleared = new Set();
+
+function lapseAffected(a) {
+  const fk = trialFeatureOf(a); if (!fk) return false;
+  const d = trialDecisions.get(a.id); if (!d) return false;
+  return !d.ok || (fk === 'indicator' && !d.pro && a.alertMode === 'repeating');
+}
+
+function lapseSweep() {
+  if (!TRIAL_ENFORCE || typeof expireAlert !== 'function' || typeof rtdbSet !== 'function' || typeof userIsPro !== 'function') return;
+  const aff = new Map(), withFk = new Set();
+  for (const a of Object.values(activeAlerts)) {
+    if (!a || !a.userId || !trialFeatureOf(a)) continue;
+    withFk.add(a.userId);
+    if (lapseAffected(a)) { let l = aff.get(a.userId); if (!l) aff.set(a.userId, l = []); l.push(a); }
+  }
+  for (const uid of withFk) {
+    if (lapseBusy.has(uid)) continue;
+    const pro = userIsPro(uid);
+    if (pro === null) continue;
+    const list = aff.get(uid) || [];
+    if (pro === false && !list.length && !lapseDeadlines.has(uid)) { lapseSeen.delete(uid); lapseProCleared.delete(uid); continue; }
+    if (pro === true && lapseProCleared.has(uid)) continue;
+    lapseBusy.add(uid);
+    lapseTick(uid, list, pro).catch(e => warn(`lapseTick ${uid}: ${e.message}`)).finally(() => lapseBusy.delete(uid));
+  }
+}
+
+async function lapseWrite(uid, dl) {
+  if (dl.size) await rtdbSet(`planLapse/${uid}`, Object.fromEntries(dl));
+  else await rtdbDelete(`planLapse/${uid}`);
+}
+
+async function lapseTick(uid, list, pro) {
+  if (pro === true) {                                              // upgraded: everything recovers
+    await rtdbDelete(`planLapse/${uid}`);
+    lapseProCleared.add(uid); lapseDeadlines.delete(uid); lapseSeen.delete(uid);
+    return;
+  }
+  lapseProCleared.delete(uid);
+  if (!lapseDeadlines.has(uid)) {
+    const v = await rtdbGet(`planLapse/${uid}`);
+    if (v && typeof v === 'object' && v.error) throw new Error(`planLapse read failed: ${v.error}`);
+    lapseDeadlines.set(uid, new Map(Object.entries(v || {}).map(([k, x]) => [k, +x])));
+  }
+  const dl = lapseDeadlines.get(uid), ids = new Set(list.map(a => a.id)), now = Date.now();
+  let changed = false;
+  for (const id of [...dl.keys()]) {
+    if (!activeAlerts[id] || (trialDecisions.has(id) && !ids.has(id))) { dl.delete(id); changed = true; }   // deleted / recovered / got a credit
+  }
+  if (!list.length) { lapseSeen.delete(uid); if (changed) await lapseWrite(uid, dl); if (!dl.size) lapseDeadlines.delete(uid); return; }
+  if (!lapseSeen.has(uid)) lapseSeen.set(uid, now);
+  const need = list.filter(a => !dl.has(a.id));
+  if (need.length) {
+    if (now - lapseSeen.get(uid) < LAPSE_CONFIRM_MS) { if (changed) await lapseWrite(uid, dl); return; }
+    if (await readPlanPro(uid)) return;                           // upgraded meanwhile
+    for (const a of need) { dl.set(a.id, now + LAPSE_GRACE_MS); changed = true; log(`⏳ Plan lapse: ${alertDesc(a)} (${a.id}) user=${uid} — deleted in ${Math.round(LAPSE_GRACE_MS / 3600000 * 10) / 10} h unless the plan returns`); }
+  }
+  if (changed) await lapseWrite(uid, dl);
+  const due = list.filter(a => dl.has(a.id) && now >= dl.get(a.id));
+  if (!due.length) return;
+  if (!LAPSE_ENFORCE) { log(`(log only) ${due.length} plan-lapse alert(s) would be deleted for ${uid}`); return; }
+  if (await readPlanPro(uid)) return;
+  for (const a of due) { await expireAlert(a, 'plan lapse'); dl.delete(a.id); }
+  await lapseWrite(uid, dl);
 }
 
 // ════════════════════════════════════════════════════════════════════════════
