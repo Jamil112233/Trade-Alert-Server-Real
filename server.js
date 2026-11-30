@@ -3175,6 +3175,7 @@ function startHealthServer() {
   const port = process.env.PORT || 3000;
   http.createServer((req, res) => {
     if (voiceHandleRequest(req, res)) return;   // VOICE-FEATURE
+    if (billing.handleRequest(req, res)) return;   // SUBSCRIPTIONS
     // Test email endpoint — hit this URL in browser to verify email alerts work
     if (req.url === '/test-email') {
       sendAlertEmail('test', 'TradeAlert server email test', 'This is a test email from your TradeAlert server.\nIf you received this, email alerts are working correctly.');
@@ -4843,6 +4844,59 @@ function startVoiceModule() {
 }
 
 // ════════════════════════════════════════════════════════════════════════════
+// SECTION 14 — SUBSCRIPTIONS (Google Play Billing; logic lives in billing.js)
+//   env: PLAY_SERVICE_ACCOUNT (service account JSON), BILLING_RTDN_SECRET (shared secret in the Pub/Sub push URL),
+//        PLAY_PACKAGE (default com.dreamlabs.tradealert), PLAY_PRODUCT_ID (default pro), FOUNDER_LIMIT (default 10)
+// ════════════════════════════════════════════════════════════════════════════
+let _playToken = null, _playTokenExp = 0;
+async function getPlayToken() {
+  if (_playToken && Date.now() < _playTokenExp - 60000) return _playToken;
+  const sa  = JSON.parse(process.env.PLAY_SERVICE_ACCOUNT);
+  const now = Math.floor(Date.now() / 1000);
+  const b64u = s => Buffer.from(s).toString('base64').replace(/\+/g,'-').replace(/\//g,'_').replace(/=/g,'');
+  const msg = `${b64u(JSON.stringify({ alg:'RS256', typ:'JWT' }))}.${b64u(JSON.stringify({
+    iss: sa.client_email, scope: 'https://www.googleapis.com/auth/androidpublisher',
+    aud: 'https://oauth2.googleapis.com/token', exp: now + 3600, iat: now }))}`;
+  const sign = require('crypto').createSign('RSA-SHA256'); sign.update(msg);
+  const sig = sign.sign(sa.private_key, 'base64').replace(/\+/g,'-').replace(/\//g,'_').replace(/=/g,'');
+  const res = await fetchJson('https://oauth2.googleapis.com/token', { method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: `grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=${msg}.${sig}` });
+  if (!res || !res.access_token) throw new Error('Google Play token request failed');
+  _playToken = res.access_token; _playTokenExp = Date.now() + (res.expires_in || 3600) * 1000;
+  return _playToken;
+}
+function playRequest(method, path, bodyObj) {
+  return getPlayToken().then(token => new Promise((resolve, reject) => {
+    const body = bodyObj ? JSON.stringify(bodyObj) : null;
+    const req = https.request({ hostname: 'androidpublisher.googleapis.com', port: 443, method, path,
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...(body ? { 'Content-Length': Buffer.byteLength(body) } : {}) } }, r => {
+      let data = ''; r.on('data', c => data += c);
+      r.on('end', () => { let json = null; try { json = data ? JSON.parse(data) : null; } catch (e) {} resolve({ status: r.statusCode, json }); });
+    });
+    req.setTimeout(15000, () => req.destroy(new Error('Play API timeout')));
+    req.on('error', reject);
+    if (body) req.write(body);
+    req.end();
+  }));
+}
+const billing = require('./billing.js')({
+  packageName: process.env.PLAY_PACKAGE || 'com.dreamlabs.tradealert',
+  productId:   process.env.PLAY_PRODUCT_ID || 'pro',
+  founderLimit: parseInt(process.env.FOUNDER_LIMIT || '10', 10) || 10,
+  log, warn, rtdbGet, rtdbSet, rtdbDelete, playRequest,
+  verifyToken: voiceVerifyToken,
+  enabled:    () => !!process.env.PLAY_SERVICE_ACCOUNT,
+  rtdnSecret: () => process.env.BILLING_RTDN_SECRET || '',
+});
+function startBilling() {
+  if (!process.env.PLAY_SERVICE_ACCOUNT) { log('💳 Subscriptions: OFF (PLAY_SERVICE_ACCOUNT not set)'); return; }
+  if (!process.env.BILLING_RTDN_SECRET) warn('💳 BILLING_RTDN_SECRET not set — Google renewal notifications will be refused');
+  log('💳 Subscriptions: ON (Google Play Billing)');
+  setInterval(() => { billing.sweep().catch(e => warn(`billing sweep error: ${e.message}`)); }, 10 * 60 * 1000);
+}
+
+// ════════════════════════════════════════════════════════════════════════════
 // MAIN
 // ════════════════════════════════════════════════════════════════════════════
 
@@ -4856,6 +4910,7 @@ async function main() {
   }
 
   startHealthServer();
+  startBilling();
   startRtdbListener();
 
   // Safety-net REST poll for alerts — self-heals activeAlerts if the SSE
