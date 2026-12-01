@@ -5,6 +5,7 @@
  * The server is the only thing that may turn a Pro plan on or off after this:
  *   POST /billing/verify          app -> server after a purchase (Firebase ID token). Server asks Google, sets plans/{uid}.
  *   GET  /billing/founder         app -> server: is the Founder offer (50 %, first N accounts) available to this account?
+ *   GET  /billing/status          app -> server: this account's subscription (plan, state, expiry) for the Upgrade screen timer.
  *   POST /billing/rtdn?key=SECRET Google (Pub/Sub push): renew / cancel / hold / expire / refund. Server re-asks Google, sets plans/{uid}.
  *   sweep()                       safety net every 10 min: re-checks subscriptions whose paid period ran out without a notification.
  *
@@ -143,6 +144,15 @@ module.exports = function createBilling(d) {
     return null;
   }
 
+  // What the Upgrade screen shows for a subscriber (never returns the purchase token).
+  async function statusOf(uid) {
+    const r = await d.rtdbGet(`billing/${uid}`);
+    if (bad(r)) throw new Error('billing read failed');
+    if (!r || typeof r !== 'object') return { hasSubscription: false };
+    return { hasSubscription: true, pro: !!r.pro, state: r.state || '', basePlanId: r.basePlanId || '',
+             expiryMs: r.expiryMs || 0, founder: !!r.founder, serverNow: now() };
+  }
+
   // ── HTTP ────────────────────────────────────────────────────────────────
   function readBody(req, max = 65536) {
     return new Promise((resolve, reject) => {
@@ -222,6 +232,7 @@ module.exports = function createBilling(d) {
         return send(c, o);
       }
       if (path === '/billing/founder' && req.method === 'GET') return send(200, await founderStatus(uid));
+      if (path === '/billing/status'  && req.method === 'GET') return send(200, await statusOf(uid));
       return send(404, { error: 'not found' });
     })().catch(e => { warn(`Billing request error: ${e.message}`); try { send(500, { error: 'server error' }); } catch (_) {} });
     return true;
@@ -247,5 +258,5 @@ module.exports = function createBilling(d) {
     }
   }
 
-  return { handleRequest, sweep, interpret, apply, founderStatus, handleVerify, handleRtdn, _sha: sha };
+  return { handleRequest, sweep, interpret, apply, founderStatus, statusOf, handleVerify, handleRtdn, _sha: sha };
 };
