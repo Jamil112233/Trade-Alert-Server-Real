@@ -4284,10 +4284,94 @@ function planPump() {
   }
 }
 function userIsPro(uid) {
+  if (plansLive.ready) return plansLive.map.get(uid) === 'pro';   // live stream: every plan is already in memory (missing = free), no network at all
   const c = planCache.get(uid);
   if (c && Date.now() - c.at < 15000) return c.pro;   // short: a plan change (Pro <-> free) must reach alerts within seconds
   if (!planFetching.has(uid)) { planFetching.add(uid); planQueue.push(uid); planPump(); }
   return c ? c.pro : null;
+}
+
+
+// ── Live plans stream ────────────────────────────────────────────────────────────────────────────────────────
+// One SSE stream on RTDB `plans` keeps every user's plan in memory (full list once on connect, then only changes), so
+// userIsPro() needs no per-user Firebase read. While the stream is down / not loaded yet, plansLive.ready is false and
+// userIsPro() falls back to the old per-user read, so nothing breaks. A full re-read every 10 min repairs any missed event.
+const plansLive = { ready: false, map: new Map() };
+function plansApply(uid, val) {
+  if (!uid) return;
+  const before = plansLive.map.get(uid);
+  if (typeof val === 'string' && val) plansLive.map.set(uid, val); else plansLive.map.delete(uid);
+  if (plansLive.ready && (before === 'pro') !== (plansLive.map.get(uid) === 'pro')) setTimeout(() => { try { voiceReconcile(); } catch (e) {} }, 0);
+}
+function plansReplaceAll(obj) {
+  const next = new Map();
+  if (obj && typeof obj === 'object') for (const [k, v] of Object.entries(obj)) if (typeof v === 'string') next.set(k, v);
+  const changed = [];
+  for (const [k, v] of next) if ((plansLive.map.get(k) === 'pro') !== (v === 'pro')) changed.push(k);
+  for (const k of plansLive.map.keys()) if (!next.has(k) && plansLive.map.get(k) === 'pro') changed.push(k);
+  plansLive.map = next;
+  if (plansLive.ready && changed.length) setTimeout(() => { try { voiceReconcile(); } catch (e) {} }, 0);
+}
+function plansHandleEvent(event, dataStr) {
+  if (event === 'keep-alive') return;
+  if (event === 'cancel' || event === 'auth_revoked') throw new Error(`plans stream ${event}`);
+  let msg; try { msg = JSON.parse(dataStr); } catch (e) { return; }
+  if (!msg) return;
+  const path = msg.path || '/', data = msg.data;
+  if (event === 'put') {
+    if (path === '/') { plansReplaceAll(data); plansLive.ready = true; }
+    else { const parts = path.split('/').filter(Boolean); if (parts.length === 1) plansApply(parts[0], data); }
+  } else if (event === 'patch') {
+    if (path === '/' && data && typeof data === 'object') for (const [k, v] of Object.entries(data)) plansApply(k, v);
+  }
+}
+function startPlansStream() {
+  if (process.env.PLANS_STREAM === '0') return;          // kill switch: back to per-user reads
+  let connecting = false, timer = null, fails = 0;
+  const later = ms => { if (timer) return; timer = setTimeout(() => { timer = null; connect(); }, ms); };
+  function connect() {
+    if (connecting) return;
+    connecting = true;
+    let done = false, idle = null;
+    const fail = (why, ms) => {
+      if (done) return; done = true; connecting = false; clearTimeout(idle);
+      plansLive.ready = false;                                 // fall back to per-user reads until the stream is loaded again
+      fails++; warn(`Plans stream: ${why} — reconnecting in ${Math.round(ms / 1000)}s`);
+      try { req.destroy(); } catch (e) {}
+      later(ms);
+    };
+    const bump = () => { clearTimeout(idle); idle = setTimeout(() => fail('no data for 120s', 5000), 120000); };   // Firebase sends a keep-alive every ~30s
+    const u = new URL(`${FIREBASE_URL}/plans.json?auth=${FIREBASE_SECRET}&stream=true`);
+    const req = https.request({ hostname: u.hostname, port: 443, path: u.pathname + u.search, method: 'GET',
+      headers: { 'Accept': 'text/event-stream', 'Cache-Control': 'no-cache' } }, res => {
+      if (res.statusCode !== 200) { res.destroy(); return fail(`status ${res.statusCode}`, res.statusCode === 402 ? 60000 : Math.min(10000 * (fails + 1), 60000)); }
+      log('Plans stream connected'); fails = 0; bump();
+      let buf = '', ev = null, dat = null;
+      res.on('data', chunk => {
+        bump();
+        buf += chunk.toString();
+        const lines = buf.split('\n'); buf = lines.pop();
+        for (const line of lines) {
+          if (line.startsWith('event:')) ev = line.slice(6).trim();
+          else if (line.startsWith('data:')) dat = line.slice(5).trim();
+          else if (line === '' && ev) {
+            try { plansHandleEvent(ev, dat); } catch (e) { return fail(e.message, 5000); }
+            ev = null; dat = null;
+          }
+        }
+      });
+      res.on('end', () => fail('stream ended', 5000));
+      res.on('error', e => fail(e.message, 5000));
+    });
+    req.on('error', e => fail(e.message, Math.min(10000 * (fails + 1), 60000)));
+    req.end();
+  }
+  connect();
+  // Safety net: full re-read now and then (repairs anything a dropped event could have left wrong)
+  setInterval(async () => {
+    if (!plansLive.ready) return;
+    try { const all = await rtdbGet('plans'); if (all === null || (all && typeof all === 'object' && !all.error)) plansReplaceAll(all); } catch (e) {}
+  }, 10 * 60 * 1000);
 }
 
 function voiceEligible(id, a) {
@@ -4912,6 +4996,7 @@ async function main() {
   startHealthServer();
   startBilling();
   startRtdbListener();
+  startPlansStream();
 
   // Safety-net REST poll for alerts — self-heals activeAlerts if the SSE
   // stream above silently fails to deliver data (as happened once in production).
