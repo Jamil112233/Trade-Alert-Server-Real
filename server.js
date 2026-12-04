@@ -1361,7 +1361,7 @@ async function checkServerStopFlag() {
 function alertCountsText(list) {
   let ind = 0, candle = 0, price = 0;
   for (const a of list) {
-    if (a.alertKind === 'indicator') ind++;
+    if (a.alertKind === 'indicator' || a.alertKind === 'combo') ind++;
     else if (a.candleClose) candle++;
     else price++;
   }
@@ -1393,7 +1393,7 @@ function checkAlerts() {
       if (mode === 'once' && recentlyTriggered.has(alert.id)) continue;
       if (alert.enabled === false) continue; // paused by the user (repeating alerts only)
       if (serverStopped && alert.userEmail !== DEV_EMAIL) continue;
-      if (alert.alertKind === 'indicator') continue; // EMA alerts → Section 12 (indicator engine)
+      if (alert.alertKind === 'indicator' || alert.alertKind === 'combo') continue; // EMA alerts → Section 12 (indicator engine); combo alerts → Section 12b
       if (!trialAllowed(alert)) continue;   // daily creation limit + Trade Setup trial (Section 10a4) — plain alerts of normal users always pass
       // TRADE SETUP: while waiting for the ENTRY a candle-close setup is handled at the minute boundary; once the entry is
       // taken, take profit / stop loss are always plain price touches (no candle-close option), so they come through here.
@@ -1890,7 +1890,7 @@ async function processTriggeredAlert(alert, hitPrice) {
       pair:        { stringValue: String(alert.pairSymbol || alert.pair || '') },
       targetPrice: { doubleValue: Number(alert.targetPrice) || 0 },
       candleClose: { booleanValue: !!alert.candleClose },
-      alertKind:   { stringValue: alert.alertKind === 'indicator' ? 'indicator' : 'price' },
+      alertKind:   { stringValue: alert.alertKind === 'indicator' ? 'indicator' : (alert.alertKind === 'combo' ? 'combo' : 'price') },
       layoutId:    { stringValue: alert.layout || 'main' },
       layout:      { stringValue: await getLayoutName(userId, alert.layout || 'main') },
       triggerTime: { stringValue: pkTimeFull(hitTime) },
@@ -2192,7 +2192,7 @@ const TRIAL_FEATURES = {
 };
 function trialFeatureOf(a) {
   if (!a) return null;
-  if (a.alertKind === 'indicator') return 'indicator';
+  if (a.alertKind === 'indicator' || a.alertKind === 'combo') return 'indicator';   // combo alerts spend the same trial credits as indicator alerts
   if (a.setup === true) return 'setup';
   return null;
 }
@@ -2655,6 +2655,7 @@ function mailAlertInfo(a) {
     const side = a.setupSide === 'sell' ? 'Sell' : 'Buy';
     return { kind: 'Trade Setup' + (a.setupEntered ? ' (open trade)' : ''), target: `${side} · entry ${fmt(a.setupEntry)} · TP ${fmt(a.setupTp)} · SL ${fmt(a.setupSl)}` };
   }
+  if (a.alertKind === 'combo') return { kind: 'Combo alert' + (a.alertMode === 'repeating' ? ' (repeating)' : ''), target: (typeof comboText === 'function' ? comboText(a) : '') };
   if (a.alertKind === 'indicator') {
     const t = String(a.indicatorType || 'ema').toUpperCase();
     let periods = [];
@@ -2964,7 +2965,7 @@ async function processRepeatingTrigger(alert, hitPrice, crossSide, hitTarget) {
       pair:            { stringValue: String(alert.pairSymbol || '') },
       targetPrice:     { doubleValue: Number(hitTarget != null ? hitTarget : alert.targetPrice) || 0 },
       candleClose:     { booleanValue: !!alert.candleClose },
-      alertKind:       { stringValue: alert.alertKind === 'indicator' ? 'indicator' : 'price' },
+      alertKind:       { stringValue: alert.alertKind === 'indicator' ? 'indicator' : (alert.alertKind === 'combo' ? 'combo' : 'price') },
       repeating:       { booleanValue: true },
       triggeredCount:  { integerValue: String(newCount) },
       cooldownMinutes: { integerValue: String(parseInt(alert.cooldownMinutes, 10) || 5) },
@@ -3066,7 +3067,8 @@ async function sendFCM(userId, alert, hitPrice) {
 
   const isAlarm  = alert.alarm === true;
   const isIndicator = alert.alertKind === 'indicator';
-  const hitType  = isIndicator
+  const isComboA = alert.alertKind === 'combo';
+  const hitType  = isComboA ? `Combo · ${(comboParse(alert) || []).length} conditions` : isIndicator
     ? `${alert.candleClose ? 'Candle Confirmation' : 'Touch'} · ${alert.indicatorType === 'rsi' ? `RSI ${alert.indicatorPeriod} = ${alert.indicatorTarget}` : alert.indicatorType === 'vwap' ? 'VWAP' : alert.indicatorMode === 'crossover' ? `${String(alert.indicatorType || 'ema').toUpperCase()} ${alert.indicatorPeriod} × ${alert.indicatorPeriod2} Cross` : `${String(alert.indicatorType || 'ema').toUpperCase()} ${alert.indicatorPeriod}`} · ${alert.timeframe}`
     : (alert.candleClose ? `Candle Close · ${alert.timeframe}` : 'Instant Hit');
   const priceStr = formatPrice(hitPrice, alert.pairSymbol);
@@ -3104,7 +3106,8 @@ async function sendFCM(userId, alert, hitPrice) {
         alertMode:       alert.alertMode === 'repeating' ? 'repeating' : 'once',
         cooldownMinutes: String(alert.cooldownMinutes || 5),
         triggeredCount:  String(alert.triggeredCount || 0),
-        alertKind:       isIndicator ? 'indicator' : 'price',
+        alertKind:       isIndicator ? 'indicator' : (isComboA ? 'combo' : 'price'),
+        comboText:       isComboA ? comboText(alert) : '',
         indicatorType:   String(alert.indicatorType || ''),
         indicatorMode:   String(alert.indicatorMode || ''),
         indicatorPeriod: String(alert.indicatorPeriod || 0),
@@ -3176,6 +3179,7 @@ function startHealthServer() {
   http.createServer((req, res) => {
     if (voiceHandleRequest(req, res)) return;   // VOICE-FEATURE
     if (billing.handleRequest(req, res)) return;   // SUBSCRIPTIONS
+    if (comboHandleRequest(req, res)) return;      // COMBO ALERTS
     // Test email endpoint — hit this URL in browser to verify email alerts work
     if (req.url === '/test-email') {
       sendAlertEmail('test', 'TradeAlert server email test', 'This is a test email from your TradeAlert server.\nIf you received this, email alerts are working correctly.');
@@ -3228,7 +3232,7 @@ function startHealthServer() {
         alertMode:       a.alertMode === 'repeating' ? 'repeating' : 'once',
         cooldownMinutes: a.alertMode === 'repeating' ? (a.cooldownMinutes || 0) : 0,
         enabled:         a.enabled !== false, // false = repeating alert paused by the user
-        alertKind:       a.alertKind === 'indicator' ? 'indicator' : 'price',
+        alertKind:       a.alertKind === 'indicator' ? 'indicator' : (a.alertKind === 'combo' ? 'combo' : 'price'),
         indicatorType:   a.indicatorType || '',
         indicatorMode:   a.indicatorMode || '',
         indicatorPeriod: a.indicatorPeriod || 0,
@@ -3719,12 +3723,21 @@ function indLogNewAlerts() {
 function syncIndicatorStates() {
   const wanted = new Map(); // key → Set(periods)
   for (const a of Object.values(activeAlerts)) {
+    if (a && a.alertKind === 'combo') {                       // Combo alert (Section 12b): every condition needs its own group / indicator state
+      const cs = comboParse(a);
+      if (cs && trialAllowed(a)) for (const n of comboNeeds(a.pairSymbol, cs)) { if (!wanted.has(n.key)) wanted.set(n.key, new Set()); wanted.get(n.key).add(n.sk); }
+      continue;
+    }
     if (!indIsValid(a)) continue;
     const key = indKey(a.pairSymbol, a.timeframe);
     if (!wanted.has(key)) wanted.set(key, new Set());
     for (const k of indKeysOf(a)) wanted.get(key).add(k);
   }
   const now = Date.now();
+  for (const [key, m] of indExtraWanted) {                   // short leases taken by /combo/check (the "already met" check before an alert exists)
+    for (const [sk, exp] of m) { if (exp < now) m.delete(sk); else { if (!wanted.has(key)) wanted.set(key, new Set()); wanted.get(key).add(sk); } }
+    if (!m.size) indExtraWanted.delete(key);
+  }
 
   for (const [key, periods] of wanted) {
     let g = indGroups.get(key);
@@ -4084,6 +4097,195 @@ function indDebugSnapshot() {
   return { groups, unsupportedAlerts: Object.values(activeAlerts).filter(a => a.alertKind === 'indicator' && !indIsValid(a)).length };
 }
 
+
+// ════════════════════════════════════════════════════════════════════════════
+// SECTION 12b — COMBO ALERTS
+// One alert = 2..5 conditions that must ALL be true at the same moment. alertKind = 'combo', pairSymbol as usual,
+// comboConditions = JSON string: [{k,op,v,p,tf,cc}]
+//   k   'price' | 'ema' | 'sma' | 'dema' | 'rsi' | 'vwap'         op  'below' | 'above'
+//   v   price level (k=price) or RSI target (k=rsi)                p   indicator period (ema/sma/dema/rsi)
+//   tf  M1|M5|M15|H1 (candle-close price and every indicator)      cc  true = judge by the last CLOSED candle, false = live price
+// Meaning of one condition:   price: price below/above v   ·   ema/sma/dema/vwap: price below/above the indicator   ·   rsi: RSI below/above v
+// Fires on the moment the whole set turns from "not all true" to "all true". Repeating alerts re-arm when any condition turns false.
+// The create screen asks /combo/check first, so an alert whose conditions are ALREADY all true is never created.
+// Combo alerts spend the same trial credits as indicator alerts (trialFeatureOf) and are Pro features after that.
+// ════════════════════════════════════════════════════════════════════════════
+const indExtraWanted = new Map();        // key `${sym}|${tf}` -> Map(stateKey -> expiresAtMs)  (leases from /combo/check)
+const comboState = new Map();            // alertId -> { met, sig }
+const comboParseCache = new WeakMap();   // alert object -> { raw, list }
+const COMBO_LEASE_MS = 3 * 60 * 1000;
+
+function comboNorm(c, sym) {
+  if (!c || typeof c !== 'object') return null;
+  const k = String(c.k || '').toLowerCase();
+  const op = c.op === 'above' ? 'above' : (c.op === 'below' ? 'below' : null);
+  if (!op) return null;
+  const v = parseFloat(c.v), p = parseInt(c.p, 10) || 0;
+  const cc = c.cc === true || c.cc === 'true';
+  const tf = c.tf ? String(c.tf) : '';
+  if (k === 'price') {
+    if (!(v > 0)) return null;
+    if (!cc) return { k, op, v, p: 0, cc: false, tf: '' };
+    return (IND_TF_MS[tf] && indSource(sym)) ? { k, op, v, p: 0, cc: true, tf } : null;
+  }
+  if (!IND_TYPES.has(k) || !IND_TF_MS[tf] || !indSource(sym)) return null;
+  if (k === 'vwap') return indSource(sym) === 'gate' ? { k, op, v: 0, p: 0, cc, tf } : null;   // VWAP needs real volume: crypto only
+  if (k === 'rsi') return (p >= IND_RSI_MIN_LEN && p <= IND_RSI_MAX_LEN && v >= 1 && v <= 100) ? { k, op, v, p, cc, tf } : null;
+  return (p >= IND_MIN_PERIOD && p <= IND_MAX_PERIOD) ? { k, op, v: 0, p, cc, tf } : null;
+}
+
+/** Validated conditions of a combo alert (2..5) or null when anything is wrong. Cached per alert object. */
+function comboParse(a) {
+  if (!a || typeof a !== 'object') return null;
+  const raw = a.comboConditions;
+  const hit = comboParseCache.get(a);
+  if (hit && hit.raw === raw) return hit.list;
+  let arr = null;
+  try {
+    const v = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    arr = Array.isArray(v) ? v : (v && typeof v === 'object' ? Object.values(v) : null);
+  } catch (e) { arr = null; }
+  let list = null;
+  if (arr && arr.length >= 2 && arr.length <= 5) {
+    list = [];
+    for (const c of arr) { const n = comboNorm(c, a.pairSymbol); if (!n) { list = null; break; } list.push(n); }
+  }
+  comboParseCache.set(a, { raw, list });
+  return list;
+}
+
+/** Group key + state key every condition needs. A candle-close price condition only needs candles: a cheap SMA(3) state loads them. */
+function comboNeeds(sym, conds) {
+  const out = [];
+  for (const c of conds) {
+    if (c.k === 'price' && !c.cc) continue;
+    out.push({ key: indKey(sym, c.tf), sk: c.k === 'price' ? indStateKey('sma', 3) : indStateKey(c.k, c.p) });
+  }
+  return out;
+}
+
+function comboLabel(c) {
+  const op = c.op === 'below' ? 'below' : 'above';
+  const tf = c.tf ? ` (${c.tf})` : '';
+  if (c.k === 'price') return c.cc ? `${c.tf} close ${op} ${c.v}` : `Price ${op} ${c.v}`;
+  const T = c.k.toUpperCase();
+  if (c.k === 'rsi') return `RSI ${c.p} ${op} ${c.v}${c.cc ? ' · close' : ''}${tf}`;
+  if (c.k === 'vwap') return `Price ${op} VWAP${c.cc ? ' · close' : ''}${tf}`;
+  return `Price ${op} ${T} ${c.p}${c.cc ? ' · close' : ''}${tf}`;
+}
+function comboText(a) { const cs = comboParse(a); return cs ? cs.map(comboLabel).join(' + ') : ''; }
+
+/** One condition: true / false, or null when it can't be judged yet (data not loaded / market closed).
+ *  px = price to use for "live" conditions (given by the pre-check, which has no live feed for a pair nobody watches yet). */
+function comboCondState(sym, c, px) {
+  const live = px != null ? px : livePrice[sym];
+  const cmp = (x, y) => (c.op === 'below' ? x < y : x > y);
+  if (c.k === 'price' && !c.cc) {
+    if (px == null && !indMarketOpen(sym)) return null;                   // stale weekend price — same rule as price alerts
+    return live > 0 ? cmp(live, c.v) : null;
+  }
+  const g = indGroups.get(indKey(sym, c.tf));
+  if (!g || !g.ready) return null;
+  if (c.k === 'price') return g.lastCandle ? cmp(g.lastCandle.c, c.v) : null;
+  const st = g.periods.get(indStateKey(c.k, c.p));
+  if (!st || !st.ready) return null;
+  if (c.cc) {
+    if (!g.lastCandle) return null;
+    return c.k === 'rsi' ? cmp(st.val, c.v) : cmp(g.lastCandle.c, st.val);
+  }
+  if (px == null && !indMarketOpen(sym)) return null;
+  if (!(live > 0)) return null;
+  const lv = indLiveValue(st, live);
+  return c.k === 'rsi' ? cmp(lv, c.v) : cmp(live, lv);
+}
+
+function comboFire(a, conds, price) {
+  const repeating = a.alertMode === 'repeating';
+  a.lastMet = true;
+  if (activeAlerts[a.id]) {
+    rtdbSet(`alerts/${a.userId}/${a.id}/lastMet`, true).then(() => rtdbRemoveIfDeleted(a.userId, a.id)).catch(() => {});
+  }
+  a.targetPrice = price;
+  a.direction = conds.every(c => c.op === 'above') ? 'above' : 'below';
+  if (repeating) {
+    const cooldownMs = Math.max(1, parseInt(a.cooldownMinutes, 10) || 5) * 60000;
+    if (Date.now() - (a.lastTriggeredAt || 0) < cooldownMs) { log(`  🔁 Combo alert ${a.id} matched but in cooldown — match consumed`); return; }
+    log(`🎯🔁 Combo repeating alert triggered: ${a.pairSymbol} ${comboText(a)} user=${a.userId}`);
+    processRepeatingTrigger(a, price, a.direction, price).catch(e => err(`processRepeatingTrigger (combo) error: ${e.message}`));
+    return;
+  }
+  if (recentlyTriggered.has(a.id)) return;
+  recentlyTriggered.add(a.id);
+  log(`🎯 Combo alert triggered: ${a.pairSymbol} ${comboText(a)} price=${price} user=${a.userId}`);
+  processTriggeredAlert(a, price).catch(e => { err(`processTriggeredAlert (combo) error: ${e.message}`); recentlyTriggered.delete(a.id); });
+}
+
+/** Every second, zero network: judge every combo alert from the in-memory indicator states. */
+function checkComboAlerts() {
+  for (const id of comboState.keys()) if (!activeAlerts[id]) comboState.delete(id);
+  for (const a of Object.values(activeAlerts)) {
+    if (!a || a.alertKind !== 'combo') continue;
+    try {
+      const conds = comboParse(a);
+      if (!conds || !trialAllowed(a) || indShouldSkip(a)) continue;
+      let all = true, unknown = false;
+      for (const c of conds) { const r = comboCondState(a.pairSymbol, c); if (r === null) { unknown = true; break; } if (!r) all = false; }
+      if (unknown) continue;                                              // can't judge → change nothing
+      const sig = String(a.comboConditions);
+      let st = comboState.get(a.id);
+      if (!st || st.sig !== sig) { st = { met: a.lastMet === true && !(st && st.sig !== sig), sig }; comboState.set(a.id, st); }   // edited alert → start fresh
+      if (all && !st.met) { st.met = true; comboFire(a, conds, livePrice[a.pairSymbol] || 0); }
+      else if (!all && st.met) {
+        st.met = false;
+        if (a.alertMode === 'repeating' && a.lastMet !== false) {
+          a.lastMet = false;
+          if (activeAlerts[a.id]) rtdbSet(`alerts/${a.userId}/${a.id}/lastMet`, false).then(() => rtdbRemoveIfDeleted(a.userId, a.id)).catch(() => {});
+        }
+      }
+    } catch (e) { warn(`checkComboAlerts error: ${e.message}`); }
+  }
+}
+
+// ── POST /combo/check  { pairSymbol, conditions:[...] }  → { ok, ready, met, states:[true|false|null] } ────────────────
+// Used by the create screen: are the conditions ALREADY all true? Loads the needed candles (short lease) when nobody watches this pair yet.
+const comboCheckRate = new Map();
+async function comboHandleCheck(req, res) {
+  const send = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
+  const uid = await voiceVerifyToken((String(req.headers.authorization || '').match(/^Bearer (.+)$/) || [])[1]);
+  if (!uid) return send(401, { error: 'unauthorized' });
+  const now = Date.now(), last = comboCheckRate.get(uid) || 0;
+  if (now - last < 1500) return send(429, { error: 'slow down' });
+  comboCheckRate.set(uid, now);
+  let body = ''; for await (const ch of req) { body += ch; if (body.length > 20000) return send(413, { error: 'too big' }); }
+  let j; try { j = JSON.parse(body); } catch (e) { return send(400, { error: 'bad json' }); }
+  const sym = String(j.pairSymbol || '');
+  const fake = { pairSymbol: sym, comboConditions: JSON.stringify(j.conditions || []) };
+  const conds = comboParse(fake);
+  if (!conds) return send(400, { error: 'invalid conditions' });
+  // lease: the groups / states the conditions need, plus the 1-minute candles of the pair (a price proxy when nobody watches it yet)
+  const needs = comboNeeds(sym, conds);
+  if (indSource(sym)) needs.push({ key: indKey(sym, 'M1'), sk: indStateKey('sma', 3) });
+  let leased = 0; for (const m of indExtraWanted.values()) leased += m.size;
+  if (leased > 80) return send(503, { error: 'busy' });
+  for (const n of needs) { if (!indExtraWanted.has(n.key)) indExtraWanted.set(n.key, new Map()); indExtraWanted.get(n.key).set(n.sk, now + COMBO_LEASE_MS); }
+  try { syncIndicatorStates(); } catch (e) {}
+  const t0 = Date.now(); let states = [];
+  for (;;) {
+    const gm = indGroups.get(indKey(sym, 'M1'));
+    const px = (gm && gm.ready && gm.lastCandle) ? gm.lastCandle.c : (livePrice[sym] > 0 ? livePrice[sym] : null);
+    states = conds.map(c => (c.k === 'price' && !c.cc && px == null) ? null : comboCondState(sym, c, px != null ? px : undefined));
+    if (states.every(x => x !== null) || Date.now() - t0 > 15000) break;
+    await new Promise(r => setTimeout(r, 400));
+  }
+  const ready = states.every(x => x !== null);
+  return send(200, { ok: true, ready, met: ready && states.every(x => x === true), states });
+}
+function comboHandleRequest(req, res) {
+  if (req.method !== 'POST' || !String(req.url || '').startsWith('/combo/check')) return false;
+  comboHandleCheck(req, res).catch(e => { warn(`combo check error: ${e.message}`); try { res.writeHead(500); res.end('{}'); } catch (_) {} });
+  return true;
+}
+
 // ════════════════════════════════════════════════════════════════════════════
 // SECTION 13 — VOICE ALARM  (VOICE-FEATURE)
 // Spoken alarm: when an Alarm-type price alert has voiceAlarm=true, the server writes a sentence
@@ -4377,6 +4579,7 @@ function startPlansStream() {
 function voiceEligible(id, a) {
   return !!a && VOICE_SAFE_ID.test(id) && VOICE_SAFE_ID.test(String(a.userId || '')) &&
          (a.voiceAlarm === true || a.voiceAlarm === 'true') && a.alarm === true &&
+         a.alertKind !== 'combo' &&                            // no voice for combo alerts
          (a.alertKind === 'indicator'
             ? (typeof indIsValid !== 'function' || indIsValid(a))              // indicator alert the engine can monitor
             : a.dual === true ? (Number(a.targetAbove) > 0 && Number(a.targetBelow) > 0)
@@ -5028,6 +5231,7 @@ async function main() {
 
   // Check instant alerts every second
   setInterval(checkAlerts, 1000);
+  setInterval(checkComboAlerts, 1000);   // combo alerts: in-memory only
 
   // EMA indicator engine: create/drop states + load history when EMA alerts appear (in-memory scan, no network)
   setInterval(() => { try { syncIndicatorStates(); } catch (e) { warn(`syncIndicatorStates error: ${e.message}`); } }, 5000);
