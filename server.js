@@ -4150,8 +4150,27 @@ function comboParse(a) {
     list = [];
     for (const c of arr) { const n = comboNorm(c, a.pairSymbol); if (!n) { list = null; break; } list.push(n); }
   }
+  if (list && comboConflict(list)) list = null;
   comboParseCache.set(a, { raw, list });
   return list;
+}
+
+/** Unrealistic sets: more than one price condition, the same indicator twice (same length + timeframe) in one direction,
+ *  or opposite directions that can never both be true (EMA/SMA/DEMA/VWAP above AND below; RSI "above Y" with "below X" when Y >= X). */
+function comboConflict(list) {
+  let prices = 0;
+  for (let i = 0; i < list.length; i++) {
+    const a = list[i];
+    if (a.k === 'price') { if (++prices > 1) return true; continue; }
+    for (let j = 0; j < i; j++) {
+      const b = list[j];
+      if (b.k !== a.k || b.tf !== a.tf || b.p !== a.p) continue;
+      if (a.op === b.op) return true;
+      if (a.k === 'rsi') { const below = a.op === 'below' ? a : b, above = a.op === 'below' ? b : a; if (above.v >= below.v) return true; }
+      else return true;
+    }
+  }
+  return false;
 }
 
 /** Group key + state key every condition needs. A candle-close price condition only needs candles: a cheap SMA(3) state loads them. */
