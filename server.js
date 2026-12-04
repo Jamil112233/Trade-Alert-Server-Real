@@ -4431,6 +4431,13 @@ function voiceBuildText(a) {
   const tf = tfRaw ? tfRaw[words ? 1 : 0] + ' ' : '';                       // "5 minute " (empty if unknown)
   const spoken = n => { const d = words ? null : voiceDigits(n); return d !== null ? d : voiceNumberWords(n); };
 
+  // ── Combo alerts: "Gold reaches your combo target. All 3 conditions are met." ──
+  if (a.alertKind === 'combo') {
+    const list = comboParse(a);
+    const n = list ? list.length : 0;
+    return `${pair} reaches your combo target. ${n === 2 ? 'Both' : 'All ' + (words ? voiceNumberWords(n) : n)} conditions are met.`;
+  }
+
   // ── Indicator alerts: "Gold reaches your 5 minute E M A 50." ──
   if (a.alertKind === 'indicator') {
     const type = VOICE_IND[a.indicatorType] ? a.indicatorType : 'ema';
@@ -4598,8 +4605,9 @@ function startPlansStream() {
 function voiceEligible(id, a) {
   return !!a && VOICE_SAFE_ID.test(id) && VOICE_SAFE_ID.test(String(a.userId || '')) &&
          (a.voiceAlarm === true || a.voiceAlarm === 'true') && a.alarm === true &&
-         a.alertKind !== 'combo' &&                            // no voice for combo alerts
-         (a.alertKind === 'indicator'
+         (a.alertKind === 'combo'
+            ? !!comboParse(a)                                                   // combo alert with valid conditions
+            : a.alertKind === 'indicator'
             ? (typeof indIsValid !== 'function' || indIsValid(a))              // indicator alert the engine can monitor
             : a.dual === true ? (Number(a.targetAbove) > 0 && Number(a.targetBelow) > 0)
             : a.setup === true ? (setupLevel(a, 'entry') > 0 && setupLevel(a, 'tp') > 0 && setupLevel(a, 'sl') > 0)
