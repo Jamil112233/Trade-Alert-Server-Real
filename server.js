@@ -5279,3 +5279,4 @@ main().catch(e => {
   err(`Fatal: ${e.message}`);
   process.exit(1);
 });
+// deploy-link check 2026-12-06 (comment only)
