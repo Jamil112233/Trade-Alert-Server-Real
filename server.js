@@ -3170,6 +3170,104 @@ async function updateRtdbPrices() {
   } catch(e) { warn(`RTDB price update failed: ${e.message}`); }
 }
 
+
+// ════════════════════════════════════════════════════════════════════════════
+// PRICE-STREAM — live Gold / Silver prices straight to the app (replaces the app reading RTDB prices/)
+// ════════════════════════════════════════════════════════════════════════════
+// The app opens ONE stream while a price screen is open (Favorites, Add pair, Create / Edit alert) and closes it
+// when the user leaves. Nothing is sent when nobody is watching.
+//   GET /prices/stream?symbols=XAU,XAG   Authorization: Bearer <Firebase ID token>
+//        → text/event-stream:  data: {"XAU":3643.21,"XAG":41.5,"open":true,"t":1766000000000}
+//   GET /prices/now?symbols=XAU          → same JSON once (200)
+// The old RTDB prices/ writes (updateRtdbPrices) are NOT touched — old app versions still read them until they are retired.
+const PRICE_STREAM_SYMBOLS   = ['XAU', 'XAG'];
+const PRICE_STREAM_TICK_MS   = Math.max(1000, parseInt(process.env.PRICE_STREAM_TICK_MS || '5000', 10) || 5000);
+const PRICE_STREAM_MAX_MS    = 15 * 60 * 1000;   // a stream is closed after 15 min; the app reconnects if the screen is still open
+const PRICE_STREAM_PER_USER  = 3;                // newest 3 streams per account; older ones are closed
+const PRICE_STREAM_MAX_TOTAL = 3000;
+const priceStreamClients = new Set();            // { res, uid, symbols, last, openedAt, lastWrite }
+
+function priceStreamSymbols(url) {
+  const m = String(url || '').match(/[?&]symbols=([A-Za-z,]+)/);
+  const want = (m ? m[1] : PRICE_STREAM_SYMBOLS.join(',')).toUpperCase().split(',').filter(x => PRICE_STREAM_SYMBOLS.includes(x));
+  return want.length ? Array.from(new Set(want)) : PRICE_STREAM_SYMBOLS.slice();
+}
+
+function priceStreamPayload(symbols) {
+  const o = {};
+  for (const sym of symbols) { const v = livePrice[sym]; if (v > 0) o[sym] = v; }
+  o.open = isMetalsOpen();
+  o.t = Date.now();
+  return o;
+}
+
+function priceStreamKey(o, symbols) { return symbols.map(sym => o[sym] || 0).join('|') + '|' + (o.open ? 1 : 0); }
+
+function priceStreamClose(c) {
+  if (!priceStreamClients.delete(c)) return;
+  try { c.res.end(); } catch (e) {}
+}
+
+function priceStreamTick() {
+  if (!priceStreamClients.size) return;
+  const now = Date.now();
+  const cache = new Map();                       // same symbol set → serialize once for everybody
+  for (const c of Array.from(priceStreamClients)) {
+    if (now - c.openedAt > PRICE_STREAM_MAX_MS) { priceStreamClose(c); continue; }
+    const ck = c.symbols.join(',');
+    let e = cache.get(ck);
+    if (!e) { const o = priceStreamPayload(c.symbols); e = { key: priceStreamKey(o, c.symbols), text: 'data: ' + JSON.stringify(o) + '\n\n' }; cache.set(ck, e); }
+    try {
+      if (e.key !== c.last) { c.res.write(e.text); c.last = e.key; c.lastWrite = now; }   // only when something changed
+      else if (now - c.lastWrite > 20000) { c.res.write(': ping\n\n'); c.lastWrite = now; }   // keeps the connection alive
+    } catch (err) { priceStreamClose(c); }
+  }
+}
+setInterval(priceStreamTick, PRICE_STREAM_TICK_MS);
+
+function priceStreamHandleRequest(req, res) {
+  const url = req.url || '';
+  if (url === '/admin/price-stream') {
+    const secret = req.headers['x-admin-secret'];
+    if (!process.env.ADMIN_PANEL_SECRET || secret !== process.env.ADMIN_PANEL_SECRET) {
+      res.writeHead(401, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: 'unauthorized' })); return true;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ clients: priceStreamClients.size, tickMs: PRICE_STREAM_TICK_MS }));
+    return true;
+  }
+  const isStream = url === '/prices/stream' || url.startsWith('/prices/stream?');
+  const isNow    = url === '/prices/now'    || url.startsWith('/prices/now?');
+  if (!isStream && !isNow) return false;
+  const json = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
+  (async () => {
+    const m = (req.headers['authorization'] || '').match(/^Bearer\s+(.+)$/i);
+    const uid = m ? await voiceVerifyToken(m[1]) : null;       // same Firebase token check the voice endpoints use
+    if (!uid) return json(401, { error: 'unauthorized' });
+    if (!voiceRateOk(uid)) return json(429, { error: 'slow down' });
+    const symbols = priceStreamSymbols(url);
+    if (isNow) return json(200, priceStreamPayload(symbols));
+    if (priceStreamClients.size >= PRICE_STREAM_MAX_TOTAL) return json(503, { error: 'busy' });
+    // one account can hold a few streams (two screens / a quick reconnect); the oldest ones are dropped
+    const mine = Array.from(priceStreamClients).filter(c => c.uid === uid).sort((a, b) => a.openedAt - b.openedAt);
+    while (mine.length >= PRICE_STREAM_PER_USER) priceStreamClose(mine.shift());
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      'Connection': 'keep-alive',
+      'X-Accel-Buffering': 'no'
+    });
+    const o = priceStreamPayload(symbols);                     // the current price goes out at once — no waiting for the first tick
+    res.write('retry: 3000\n');
+    res.write('data: ' + JSON.stringify(o) + '\n\n');
+    const c = { res, uid, symbols, last: priceStreamKey(o, symbols), openedAt: Date.now(), lastWrite: Date.now() };
+    priceStreamClients.add(c);
+    req.on('close', () => priceStreamClients.delete(c));
+    res.on('error', () => priceStreamClients.delete(c));
+  })().catch(() => { try { json(500, { error: 'error' }); } catch (e) {} });
+  return true;
+}
+
 // ════════════════════════════════════════════════════════════════════════════
 // SECTION 12 — HEALTH SERVER
 // ════════════════════════════════════════════════════════════════════════════
@@ -3180,6 +3278,7 @@ function startHealthServer() {
     if (voiceHandleRequest(req, res)) return;   // VOICE-FEATURE
     if (billing.handleRequest(req, res)) return;   // SUBSCRIPTIONS
     if (comboHandleRequest(req, res)) return;      // COMBO ALERTS
+    if (priceStreamHandleRequest(req, res)) return; // PRICE-STREAM
     // Test email endpoint — hit this URL in browser to verify email alerts work
     if (req.url === '/test-email') {
       sendAlertEmail('test', 'TradeAlert server email test', 'This is a test email from your TradeAlert server.\nIf you received this, email alerts are working correctly.');
