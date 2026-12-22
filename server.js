@@ -3184,7 +3184,7 @@ const PRICE_STREAM_SYMBOLS   = ['XAU', 'XAG'];
 const PRICE_STREAM_TICK_MS   = Math.max(1000, parseInt(process.env.PRICE_STREAM_TICK_MS || '5000', 10) || 5000);
 const PRICE_STREAM_MAX_MS    = 15 * 60 * 1000;   // a stream is closed after 15 min; the app reconnects if the screen is still open
 const PRICE_STREAM_PER_USER  = 3;                // newest 3 streams per account; older ones are closed
-const PRICE_STREAM_MAX_TOTAL = 3000;
+const PRICE_STREAM_MAX_TOTAL = Math.max(10, parseInt(process.env.PRICE_STREAM_MAX_TOTAL || '3000', 10) || 3000);   // raise via Render env PRICE_STREAM_MAX_TOTAL
 const priceStreamClients = new Set();            // { res, uid, symbols, last, openedAt, lastWrite }
 
 function priceStreamSymbols(url) {
@@ -3203,9 +3203,18 @@ function priceStreamPayload(symbols) {
 
 function priceStreamKey(o, symbols) { return symbols.map(sym => o[sym] || 0).join('|') + '|' + (o.open ? 1 : 0); }
 
-function priceStreamClose(c) {
+function priceStreamLog(msg, c) {
+  console.log('[' + new Date().toISOString() + '] 📡 price-stream ' + msg + (c ? ' uid=' + String(c.uid).slice(0, 6) + ' ' + c.symbols.join(',') : '') + ' · total=' + priceStreamClients.size);
+}
+
+function priceStreamClose(c, why) {
   if (!priceStreamClients.delete(c)) return;
+  priceStreamLog('closed (' + (why || 'server') + ')', c);
   try { c.res.end(); } catch (e) {}
+}
+
+function priceStreamGone(c) {          // client side went away (screen closed / network drop)
+  if (priceStreamClients.delete(c)) priceStreamLog('disconnected', c);
 }
 
 function priceStreamTick() {
@@ -3213,14 +3222,14 @@ function priceStreamTick() {
   const now = Date.now();
   const cache = new Map();                       // same symbol set → serialize once for everybody
   for (const c of Array.from(priceStreamClients)) {
-    if (now - c.openedAt > PRICE_STREAM_MAX_MS) { priceStreamClose(c); continue; }
+    if (now - c.openedAt > PRICE_STREAM_MAX_MS) { priceStreamClose(c, '15min limit'); continue; }
     const ck = c.symbols.join(',');
     let e = cache.get(ck);
     if (!e) { const o = priceStreamPayload(c.symbols); e = { key: priceStreamKey(o, c.symbols), text: 'data: ' + JSON.stringify(o) + '\n\n' }; cache.set(ck, e); }
     try {
       if (e.key !== c.last) { c.res.write(e.text); c.last = e.key; c.lastWrite = now; }   // only when something changed
       else if (now - c.lastWrite > 20000) { c.res.write(': ping\n\n'); c.lastWrite = now; }   // keeps the connection alive
-    } catch (err) { priceStreamClose(c); }
+    } catch (err) { priceStreamClose(c, 'write error'); }
   }
 }
 setInterval(priceStreamTick, PRICE_STREAM_TICK_MS);
@@ -3247,10 +3256,10 @@ function priceStreamHandleRequest(req, res) {
     if (!voiceRateOk(uid)) return json(429, { error: 'slow down' });
     const symbols = priceStreamSymbols(url);
     if (isNow) return json(200, priceStreamPayload(symbols));
-    if (priceStreamClients.size >= PRICE_STREAM_MAX_TOTAL) return json(503, { error: 'busy' });
+    if (priceStreamClients.size >= PRICE_STREAM_MAX_TOTAL) { console.log('[' + new Date().toISOString() + '] 📡 price-stream REFUSED — cap ' + PRICE_STREAM_MAX_TOTAL + ' reached'); return json(503, { error: 'busy' }); }
     // one account can hold a few streams (two screens / a quick reconnect); the oldest ones are dropped
     const mine = Array.from(priceStreamClients).filter(c => c.uid === uid).sort((a, b) => a.openedAt - b.openedAt);
-    while (mine.length >= PRICE_STREAM_PER_USER) priceStreamClose(mine.shift());
+    while (mine.length >= PRICE_STREAM_PER_USER) priceStreamClose(mine.shift(), 'replaced by newer');
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
@@ -3262,8 +3271,9 @@ function priceStreamHandleRequest(req, res) {
     res.write('data: ' + JSON.stringify(o) + '\n\n');
     const c = { res, uid, symbols, last: priceStreamKey(o, symbols), openedAt: Date.now(), lastWrite: Date.now() };
     priceStreamClients.add(c);
-    req.on('close', () => priceStreamClients.delete(c));
-    res.on('error', () => priceStreamClients.delete(c));
+    priceStreamLog('connected', c);
+    req.on('close', () => priceStreamGone(c));
+    res.on('error', () => priceStreamGone(c));
   })().catch(() => { try { json(500, { error: 'error' }); } catch (e) {} });
   return true;
 }
