@@ -860,6 +860,7 @@ for (const [sym, c] of Object.entries(CAP_PAIRS)) CAP_EPIC_TO_SYM[c.epic] = sym;
 const CAP_ALWAYS_EPICS = new Set(['GOLD', 'SILVER']);
 const CAP_TICK_FRESH_MS = 120 * 1000;      // new instruments count as "open" while a tick arrived in the last 2 min
 const capSubscribed = new Set();           // epics currently subscribed on the WebSocket
+const capOhlcSubscribed = new Set();       // epics with candle (OHLC) data — only those with an alert (price screens need just the price)
 const capUnwanted   = new Map();           // epic → consecutive sync rounds nobody needed it
 const capBadEpics   = new Set();           // epics Capital.com does not know (skipped)
 
@@ -889,6 +890,16 @@ function capDesiredEpics() {
   return want;
 }
 
+/** Epics that need candle data: Gold/Silver always, others only while an alert exists on them. */
+function capAlertEpics() {
+  const want = new Set(CAP_ALWAYS_EPICS);
+  for (const a of Object.values(activeAlerts)) {
+    const c = CAP_PAIRS[a.pairSymbol];
+    if (c && !capBadEpics.has(c.epic)) want.add(c.epic);
+  }
+  return want;
+}
+
 /** Subscribe / unsubscribe Capital.com epics so only the needed ones stream. Runs every 15s and when a price screen opens. */
 function capSyncSubs() {
   if (!capWs || capWs.readyState !== WebSocket.OPEN) return;
@@ -905,16 +916,29 @@ function capSyncSubs() {
   try {
     if (toAdd.length) {
       send('marketData.subscribe', { epics: toAdd });
-      send('OHLCMarketData.subscribe', { epics: toAdd, resolutions: ['MINUTE', 'MINUTE_5', 'MINUTE_15', 'HOUR'], type: 'classic' });
       toAdd.forEach(e => { capSubscribed.add(e); capUnwanted.delete(e); });
       log(`📈 Capital.com subscribed: ${toAdd.join(', ')} (now ${capSubscribed.size})`);
     }
     if (toDel.length) {
       send('marketData.unsubscribe', { epics: toDel });
-      send('OHLCMarketData.unsubscribe', { epics: toDel });
       toDel.forEach(e => { capSubscribed.delete(e); capUnwanted.delete(e); const sym = CAP_EPIC_TO_SYM[e]; if (sym) lastTickAt[sym] = 0; });
       log(`📉 Capital.com unsubscribed: ${toDel.join(', ')} (now ${capSubscribed.size})`);
     }
+    // Candle (OHLC) data: only for epics that have an alert — much less traffic than prices alone
+    const wantOhlc = capAlertEpics();
+    const ohlcAdd = [...wantOhlc].filter(e => capSubscribed.has(e) && !capOhlcSubscribed.has(e));
+    const ohlcDel = [...capOhlcSubscribed].filter(e => !wantOhlc.has(e) && !CAP_ALWAYS_EPICS.has(e));
+    if (ohlcAdd.length) {
+      send('OHLCMarketData.subscribe', { epics: ohlcAdd, resolutions: ['MINUTE', 'MINUTE_5', 'MINUTE_15', 'HOUR'], type: 'classic' });
+      ohlcAdd.forEach(e => capOhlcSubscribed.add(e));
+    }
+    if (ohlcDel.length) {
+      send('OHLCMarketData.unsubscribe', { epics: ohlcDel });
+      ohlcDel.forEach(e => capOhlcSubscribed.delete(e));
+    }
+    // epics dropped from prices drop their candles too
+    const gone = toDel.filter(e => capOhlcSubscribed.has(e));
+    if (gone.length) { send('OHLCMarketData.unsubscribe', { epics: gone }); gone.forEach(e => capOhlcSubscribed.delete(e)); }
   } catch (e) { warn(`capSyncSubs: ${e.message}`); }
 }
 
@@ -1061,8 +1085,9 @@ function connectCapWs() {
       cst: capCst, securityToken: capToken,
       payload: { epics: ['GOLD', 'SILVER'] }
     }));
-    capSubscribed.clear(); capUnwanted.clear();
+    capSubscribed.clear(); capUnwanted.clear(); capOhlcSubscribed.clear();
     capSubscribed.add('GOLD'); capSubscribed.add('SILVER');
+    capOhlcSubscribed.add('GOLD'); capOhlcSubscribed.add('SILVER');
 
     capWs.send(JSON.stringify({
       destination: 'OHLCMarketData.subscribe', correlationId: '2',
