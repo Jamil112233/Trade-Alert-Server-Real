@@ -154,6 +154,10 @@ const livePrice = {
   SPX500:0, US30:0, US100:0, DXY:0, NIF50:0,
   EURUSD:0, GBPUSD:0, USDJPY:0, GBPJPY:0, AUDUSD:0, USDGBP:0, // USDGBP derived as 1/GBPUSD
   USDCAD:0, USDCHF:0, NZDUSD:0, EURJPY:0,
+  // More crypto (Gate.io)
+  XLM:0, AAVE:0, ETC:0, RENDER:0,
+  // More Capital.com instruments (WebSocket, subscribed only while needed)
+  USOIL:0, UKOIL:0, DE40:0, UK100:0, JP225:0, EURGBP:0, AUDJPY:0, USDINR:0,
 };
 
 // M1 OHLC for miss-hit detection (previous closed candle high/low)
@@ -840,12 +844,96 @@ let capWs = null;
 
 // Tracks the last time a live price tick was received from Capital.com WS per symbol.
 // Used by the staleness watchdog to detect silent stalls (connected but no data flowing).
-const lastTickAt = { XAU: 0, XAG: 0 };
+// ── Capital.com instruments (live prices over the WebSocket, candles over REST) ─────────────
+// XAU/XAG are always subscribed. Every other instrument is subscribed ONLY while it is needed
+// (an active alert on it, or an app screen watching it through the price stream) and dropped again
+// ~30s after the last need, so bandwidth stays as low as before. symbol → Capital.com epic.
+// The epics are checked against Capital.com at startup (see capValidateEpics) — a wrong one is logged, not fatal.
+const CAP_PAIRS = {
+  XAU:    { epic: 'GOLD' },        XAG:    { epic: 'SILVER' },
+  USOIL:  { epic: 'OIL_CRUDE' },   UKOIL:  { epic: 'OIL_BRENT' },
+  DE40:   { epic: 'GERMANY40' },   UK100:  { epic: 'UK100' },     JP225:  { epic: 'JAPAN225' },
+  EURGBP: { epic: 'EURGBP' },      AUDJPY: { epic: 'AUDJPY' },    USDINR: { epic: 'USDINR' },
+};
+const CAP_EPIC_TO_SYM = {};
+for (const [sym, c] of Object.entries(CAP_PAIRS)) CAP_EPIC_TO_SYM[c.epic] = sym;
+const CAP_ALWAYS_EPICS = new Set(['GOLD', 'SILVER']);
+const CAP_TICK_FRESH_MS = 120 * 1000;      // new instruments count as "open" while a tick arrived in the last 2 min
+const capSubscribed = new Set();           // epics currently subscribed on the WebSocket
+const capUnwanted   = new Map();           // epic → consecutive sync rounds nobody needed it
+const capBadEpics   = new Set();           // epics Capital.com does not know (skipped)
+
+const lastTickAt = {};
+for (const sym of Object.keys(CAP_PAIRS)) lastTickAt[sym] = 0;
 
 // Snapshot of livePrice taken at the exact minute boundary (first 500ms of new minute).
 // Used as the candle close price for XAU/XAG candle-close alerts — matches the chart close exactly.
 // Key = tf ("M1","M5","M15","H1"), value = price at that boundary
-const metalCloseSnapshot = { XAU: {}, XAG: {} };
+const metalCloseSnapshot = {};
+for (const sym of Object.keys(CAP_PAIRS)) metalCloseSnapshot[sym] = {};
+
+/** Is this Capital.com instrument trading right now? Gold/Silver keep the old weekly-session rule;
+ *  the others need the weekly session AND a fresh tick (this also covers daily breaks and cash-index hours). */
+function capIsOpen(sym) {
+  if (sym === 'XAU' || sym === 'XAG') return isMetalsOpen();
+  if (!isForexOpen()) return false;
+  const t = lastTickAt[sym] || 0;
+  return t > 0 && Date.now() - t < CAP_TICK_FRESH_MS;
+}
+
+function capDesiredEpics() {
+  const want = new Set(CAP_ALWAYS_EPICS);
+  const add = sym => { const c = CAP_PAIRS[sym]; if (c && !capBadEpics.has(c.epic)) want.add(c.epic); };
+  for (const a of Object.values(activeAlerts)) add(a.pairSymbol);
+  try { for (const cl of priceStreamClients) for (const sym of cl.symbols) add(sym); } catch (e) {}   // app screens watching a price
+  return want;
+}
+
+/** Subscribe / unsubscribe Capital.com epics so only the needed ones stream. Runs every 15s and when a price screen opens. */
+function capSyncSubs() {
+  if (!capWs || capWs.readyState !== WebSocket.OPEN) return;
+  const want = capDesiredEpics();
+  const toAdd = [...want].filter(e => !capSubscribed.has(e));
+  const toDel = [];
+  for (const e of [...capSubscribed]) {
+    if (want.has(e) || CAP_ALWAYS_EPICS.has(e)) { capUnwanted.delete(e); continue; }
+    const n = (capUnwanted.get(e) || 0) + 1;
+    capUnwanted.set(e, n);
+    if (n >= 2) toDel.push(e);                       // not needed for 2 rounds in a row (~30s): drop it
+  }
+  const send = (dest, payload) => capWs.send(JSON.stringify({ destination: dest, correlationId: `s-${Date.now()}`, cst: capCst, securityToken: capToken, payload }));
+  try {
+    if (toAdd.length) {
+      send('marketData.subscribe', { epics: toAdd });
+      send('OHLCMarketData.subscribe', { epics: toAdd, resolutions: ['MINUTE', 'MINUTE_5', 'MINUTE_15', 'HOUR'], type: 'classic' });
+      toAdd.forEach(e => { capSubscribed.add(e); capUnwanted.delete(e); });
+      log(`📈 Capital.com subscribed: ${toAdd.join(', ')} (now ${capSubscribed.size})`);
+    }
+    if (toDel.length) {
+      send('marketData.unsubscribe', { epics: toDel });
+      send('OHLCMarketData.unsubscribe', { epics: toDel });
+      toDel.forEach(e => { capSubscribed.delete(e); capUnwanted.delete(e); const sym = CAP_EPIC_TO_SYM[e]; if (sym) lastTickAt[sym] = 0; });
+      log(`📉 Capital.com unsubscribed: ${toDel.join(', ')} (now ${capSubscribed.size})`);
+    }
+  } catch (e) { warn(`capSyncSubs: ${e.message}`); }
+}
+
+/** Startup check: ask Capital.com which of our epics exist (and what they are called). Wrong ones are skipped and logged. */
+async function capValidateEpics() {
+  try {
+    if (!capCst || !capToken) return;
+    const epics = Object.values(CAP_PAIRS).map(c => c.epic);
+    const res = await fetchJson(`${CAP_REST_URL}/api/v1/markets?epics=${epics.join(',')}`, { headers: { 'CST': capCst, 'X-SECURITY-TOKEN': capToken } });
+    const found = new Set();
+    for (const m of (res?.marketDetails || [])) {
+      const epic = m?.instrument?.epic;
+      if (!epic) continue;
+      found.add(epic);
+      log(`📈 Capital epic OK: ${CAP_EPIC_TO_SYM[epic] || '?'} = ${epic} "${m.instrument.name || ''}" (${m.snapshot?.marketStatus || '?'})`);
+    }
+    for (const epic of epics) if (!found.has(epic)) { capBadEpics.add(epic); warn(`📈 Capital epic NOT FOUND: ${CAP_EPIC_TO_SYM[epic]} = ${epic} — skipped`); }
+  } catch (e) { warn(`capValidateEpics: ${e.message}`); }
+}
 
 async function createCapSession() {
   // Retry loop — Capital.com returns 429 (too-many-requests) on session create,
@@ -973,6 +1061,8 @@ function connectCapWs() {
       cst: capCst, securityToken: capToken,
       payload: { epics: ['GOLD', 'SILVER'] }
     }));
+    capSubscribed.clear(); capUnwanted.clear();
+    capSubscribed.add('GOLD'); capSubscribed.add('SILVER');
 
     capWs.send(JSON.stringify({
       destination: 'OHLCMarketData.subscribe', correlationId: '2',
@@ -983,6 +1073,8 @@ function connectCapWs() {
         type: 'classic'
       }
     }));
+
+    setTimeout(capSyncSubs, 1500);   // the other instruments that are needed right now
 
     // Keep WebSocket alive with ping every 30s
     if (capWs._ping) clearInterval(capWs._ping);
@@ -1000,7 +1092,7 @@ function connectCapWs() {
     try {
       const msg  = JSON.parse(data.toString());
       const epic = msg.payload?.epic;
-      const sym  = epic === 'GOLD' ? 'XAU' : epic === 'SILVER' ? 'XAG' : null;
+      const sym  = CAP_EPIC_TO_SYM[epic] || null;
 
       // Live tick
       if (msg.destination === 'quote' && sym) {
@@ -1070,7 +1162,8 @@ const GATE_SYMBOLS = {
   ATOM:'ATOM_USDT', LTC:'LTC_USDT', BCH:'BCH_USDT', NEAR:'NEAR_USDT',
   ARB:'ARB_USDT', OP:'OP_USDT', SHIB:'SHIB_USDT', TRX:'TRX_USDT',
   SUI:'SUI_USDT', APT:'APT_USDT', PEPE:'PEPE_USDT',
-  ICP:'ICP_USDT', INJ:'INJ_USDT', FIL:'FIL_USDT', HBAR:'HBAR_USDT'
+  ICP:'ICP_USDT', INJ:'INJ_USDT', FIL:'FIL_USDT', HBAR:'HBAR_USDT',
+  XLM:'XLM_USDT', AAVE:'AAVE_USDT', ETC:'ETC_USDT', RENDER:'RENDER_USDT'
 };
 
 const GATE_REVERSE = {};
@@ -1403,7 +1496,7 @@ function checkAlerts() {
       // Skip when this symbol's market is currently closed — livePrice may hold a
       // stale pre-close value (WS stays connected on weekends, just not updating).
       const sym = alert.pairSymbol;
-      if ((sym === 'XAU' || sym === 'XAG') && !isMetalsOpen()) continue;
+      if (CAP_PAIRS[sym] && !capIsOpen(sym)) continue;
       if (FOREX_PAIRS.has(sym) && !isForexOpen()) continue;
 
       const price = livePrice[alert.pairSymbol];
@@ -1674,7 +1767,7 @@ function checkCandleCloseAlerts(closedTfs) {
       // Skip when this symbol's market is currently closed — avoids firing on
       // a stale weekend price snapshot/candle.
       const sym = alert.pairSymbol;
-      if ((sym === 'XAU' || sym === 'XAG') && !isMetalsOpen()) continue;
+      if (CAP_PAIRS[sym] && !capIsOpen(sym)) continue;
       if (FOREX_PAIRS.has(sym) && !isForexOpen()) continue;
 
       const close = getCandleClose(alert.pairSymbol, alert.timeframe);
@@ -1716,7 +1809,7 @@ function checkCandleCloseAlerts(closedTfs) {
 }
 
 function getCandleClose(sym, tf) {
-  if (sym === 'XAU' || sym === 'XAG') {
+  if (CAP_PAIRS[sym]) {
     // Use live price snapshot taken at the exact minute boundary — matches chart candle close.
     // Falls back to current live price if snapshot missing (e.g. server just started).
     return metalCloseSnapshot[sym]?.[tf] || livePrice[sym] || 0;
@@ -1740,9 +1833,9 @@ function startMinuteBoundaryChecker() {
       const closedM5  = minNow % 5  === 0;
       const closedM15 = minNow % 15 === 0;
       const closedH1  = minNow % 60 === 0;
-      for (const sym of ['XAU', 'XAG']) {
+      for (const sym of Object.keys(CAP_PAIRS)) {
         const price = livePrice[sym];
-        if (price > 0) {
+        if (price > 0 && (sym === 'XAU' || sym === 'XAG' || capIsOpen(sym))) {   // Gold/Silver exactly as before; others only while trading
           metalCloseSnapshot[sym]['M1'] = price;
           if (closedM5)  metalCloseSnapshot[sym]['M5']  = price;
           if (closedM15) metalCloseSnapshot[sym]['M15'] = price;
@@ -3145,6 +3238,10 @@ async function sendFCM(userId, alert, hitPrice) {
 
 function formatPrice(price, sym) {
   if (!price) return '—';
+  if (CAP_PAIRS[sym] && sym !== 'XAU' && sym !== 'XAG') {
+    const d = sym === 'EURGBP' ? 5 : (sym === 'AUDJPY' || sym === 'USDINR') ? 3 : 2;
+    return price.toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
+  }
   if (sym === 'XAU' || sym === 'XAG' || YAHOO_SYMBOLS[sym])
     return price.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   if (price < 0.01) return price.toFixed(8);
@@ -3180,7 +3277,8 @@ async function updateRtdbPrices() {
 //        → text/event-stream:  data: {"XAU":3643.21,"XAG":41.5,"open":true,"t":1766000000000}
 //   GET /prices/now?symbols=XAU          → same JSON once (200)
 // The old RTDB prices/ writes (updateRtdbPrices) are NOT touched — old app versions still read them until they are retired.
-const PRICE_STREAM_SYMBOLS   = ['XAU', 'XAG'];
+const PRICE_STREAM_SYMBOLS   = Object.keys(CAP_PAIRS);
+const PRICE_STREAM_DEFAULT   = ['XAU', 'XAG'];            // used when the app sends no symbols=   // Gold, Silver + the Capital.com instruments (each streams only when an app screen asks for it)
 const PRICE_STREAM_TICK_MS   = Math.max(1000, parseInt(process.env.PRICE_STREAM_TICK_MS || '5000', 10) || 5000);
 const PRICE_STREAM_MAX_MS    = 15 * 60 * 1000;   // a stream is closed after 15 min; the app reconnects if the screen is still open
 const PRICE_STREAM_PER_USER  = 3;                // newest 3 streams per account; older ones are closed
@@ -3188,20 +3286,22 @@ const PRICE_STREAM_MAX_TOTAL = Math.max(10, parseInt(process.env.PRICE_STREAM_MA
 const priceStreamClients = new Set();            // { res, uid, symbols, last, openedAt, lastWrite }
 
 function priceStreamSymbols(url) {
-  const m = String(url || '').match(/[?&]symbols=([A-Za-z,]+)/);
-  const want = (m ? m[1] : PRICE_STREAM_SYMBOLS.join(',')).toUpperCase().split(',').filter(x => PRICE_STREAM_SYMBOLS.includes(x));
-  return want.length ? Array.from(new Set(want)) : PRICE_STREAM_SYMBOLS.slice();
+  const m = String(url || '').match(/[?&]symbols=([A-Za-z0-9,]+)/);
+  const want = (m ? m[1] : PRICE_STREAM_DEFAULT.join(',')).toUpperCase().split(',').filter(x => PRICE_STREAM_SYMBOLS.includes(x));
+  return want.length ? Array.from(new Set(want)) : PRICE_STREAM_DEFAULT.slice();
 }
 
 function priceStreamPayload(symbols) {
   const o = {};
   for (const sym of symbols) { const v = livePrice[sym]; if (v > 0) o[sym] = v; }
-  o.open = isMetalsOpen();
+  o.open = isMetalsOpen();                         // kept for the first app version (Gold/Silver session)
+  o.o = {};                                        // per-symbol market state: 1 = trading, 0 = closed
+  for (const sym of symbols) o.o[sym] = capIsOpen(sym) ? 1 : 0;
   o.t = Date.now();
   return o;
 }
 
-function priceStreamKey(o, symbols) { return symbols.map(sym => o[sym] || 0).join('|') + '|' + (o.open ? 1 : 0); }
+function priceStreamKey(o, symbols) { return symbols.map(sym => (o[sym] || 0) + ':' + (o.o && o.o[sym] ? 1 : 0)).join('|') + '|' + (o.open ? 1 : 0); }
 
 function priceStreamLog(msg, c) {
   console.log('[' + new Date().toISOString() + '] 📡 price-stream ' + msg + (c ? ' uid=' + String(c.uid).slice(0, 6) + ' ' + c.symbols.join(',') : '') + ' · total=' + priceStreamClients.size);
@@ -3255,7 +3355,7 @@ function priceStreamHandleRequest(req, res) {
     if (!uid) return json(401, { error: 'unauthorized' });
     if (!voiceRateOk(uid)) return json(429, { error: 'slow down' });
     const symbols = priceStreamSymbols(url);
-    if (isNow) return json(200, priceStreamPayload(symbols));
+    if (isNow) { capSyncSubs(); return json(200, priceStreamPayload(symbols)); }
     if (priceStreamClients.size >= PRICE_STREAM_MAX_TOTAL) { console.log('[' + new Date().toISOString() + '] 📡 price-stream REFUSED — cap ' + PRICE_STREAM_MAX_TOTAL + ' reached'); return json(503, { error: 'busy' }); }
     // one account can hold a few streams (two screens / a quick reconnect); the oldest ones are dropped
     const mine = Array.from(priceStreamClients).filter(c => c.uid === uid).sort((a, b) => a.openedAt - b.openedAt);
@@ -3272,6 +3372,7 @@ function priceStreamHandleRequest(req, res) {
     const c = { res, uid, symbols, last: priceStreamKey(o, symbols), openedAt: Date.now(), lastWrite: Date.now() };
     priceStreamClients.add(c);
     priceStreamLog('connected', c);
+    capSyncSubs();                                             // subscribe the Capital.com instruments this screen needs, right now
     req.on('close', () => priceStreamGone(c));
     res.on('error', () => priceStreamGone(c));
   })().catch(() => { try { json(500, { error: 'error' }); } catch (e) {} });
@@ -3452,7 +3553,7 @@ let indBootsRunning = 0;
 
 function indSource(sym) {
   if (GATE_SYMBOLS_SET.has(sym)) return 'gate';
-  if (sym === 'XAU' || sym === 'XAG') return 'capital';
+  if (CAP_PAIRS[sym]) return 'capital';
   if (YAHOO_SYMBOLS_KEYS.has(sym)) return 'yahoo';
   return null; // e.g. USDGBP (derived from GBPUSD) — not supported for indicators yet
 }
@@ -3500,7 +3601,7 @@ function indIsValid(a) {
 function indKey(sym, tf) { return `${sym}|${tf}`; }
 
 function indMarketOpen(sym) {
-  if (sym === 'XAU' || sym === 'XAG') return isMetalsOpen();
+  if (CAP_PAIRS[sym])                 return capIsOpen(sym);
   if (YAHOO_SYMBOLS_KEYS.has(sym))    return isYahooSymbolOpen(sym);
   return true; // crypto trades 24/7
 }
@@ -3711,7 +3812,8 @@ async function indFetchYahoo(sym, tf, fromMs, toMs) {
 async function indFetchCapital(sym, tf, fromMs, toMs) {
   if (!capCst || !capToken) throw new Error('Capital.com session not ready');
   const tfMs  = IND_TF_MS[tf];
-  const epic  = sym === 'XAU' ? 'GOLD' : 'SILVER';
+  const epic  = CAP_PAIRS[sym]?.epic;
+  if (!epic) throw new Error('not a Capital.com instrument');
   const iso   = ms => new Date(ms).toISOString().slice(0, 19);
   const out   = [];
   let start   = Math.ceil(fromMs / tfMs) * tfMs;
@@ -4515,8 +4617,8 @@ function voiceSpokenPair(a) {
   n = n.replace(/&/g, ' and ').replace(/([A-Za-z])(\d)/g, '$1 $2').replace(/\s+/g, ' ').trim();
   return n;
 }
-const VOICE_DOLLAR_SYMBOLS = new Set(['XAU', 'XAG']);
-const VOICE_NO_UNIT_SYMBOLS = new Set(['SPX500', 'US30', 'US100', 'DXY', 'NIF50']);
+const VOICE_DOLLAR_SYMBOLS = new Set(['XAU', 'XAG', 'USOIL', 'UKOIL']);
+const VOICE_NO_UNIT_SYMBOLS = new Set(['SPX500', 'US30', 'US100', 'DXY', 'NIF50', 'DE40', 'UK100', 'JP225', 'EURGBP', 'AUDJPY', 'USDINR']);
 function voiceUnit(a) {
   const sym = String(a.pairSymbol || '').toUpperCase();
   if (VOICE_DOLLAR_SYMBOLS.has(sym)) return ' dollars';
@@ -5352,6 +5454,8 @@ async function main() {
   connectCapWs();
   setInterval(pingCapSession, 9 * 60 * 1000);
   startCapWsWatchdog(); // detects silent stalls — force reconnects if no tick for 2min
+  capValidateEpics();                       // log which Capital.com instruments exist
+  setInterval(capSyncSubs, 15000);          // keep subscriptions = what is needed
 
   // Gate.io WebSocket for instant crypto prices
   connectGateWs();
