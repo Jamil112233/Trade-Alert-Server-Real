@@ -858,6 +858,9 @@ const CAP_PAIRS = {
 const CAP_EPIC_TO_SYM = {};
 for (const [sym, c] of Object.entries(CAP_PAIRS)) CAP_EPIC_TO_SYM[c.epic] = sym;
 const CAP_ALWAYS_EPICS = new Set(['GOLD', 'SILVER']);
+// TEMP bandwidth test: true = every Capital.com instrument is subscribed all the time (prices + candles), like Gold/Silver.
+// Set back to false to return to "only while needed". Remove this flag after the test.
+const CAP_TEST_ALWAYS_ALL = true;
 const CAP_TICK_FRESH_MS = 120 * 1000;      // new instruments count as "open" while a tick arrived in the last 2 min
 const capSubscribed = new Set();           // epics currently subscribed on the WebSocket
 const capOhlcSubscribed = new Set();       // epics with candle (OHLC) data — only those with an alert (price screens need just the price)
@@ -884,6 +887,7 @@ function capIsOpen(sym) {
 
 function capDesiredEpics() {
   const want = new Set(CAP_ALWAYS_EPICS);
+  if (CAP_TEST_ALWAYS_ALL) for (const c of Object.values(CAP_PAIRS)) if (!capBadEpics.has(c.epic)) want.add(c.epic);
   const add = sym => { const c = CAP_PAIRS[sym]; if (c && !capBadEpics.has(c.epic)) want.add(c.epic); };
   for (const a of Object.values(activeAlerts)) add(a.pairSymbol);
   try { for (const cl of priceStreamClients) for (const sym of cl.symbols) add(sym); } catch (e) {}   // app screens watching a price
@@ -893,6 +897,7 @@ function capDesiredEpics() {
 /** Epics that need candle data: Gold/Silver always, others only while an alert exists on them. */
 function capAlertEpics() {
   const want = new Set(CAP_ALWAYS_EPICS);
+  if (CAP_TEST_ALWAYS_ALL) for (const c of Object.values(CAP_PAIRS)) if (!capBadEpics.has(c.epic)) want.add(c.epic);
   for (const a of Object.values(activeAlerts)) {
     const c = CAP_PAIRS[a.pairSymbol];
     if (c && !capBadEpics.has(c.epic)) want.add(c.epic);
@@ -955,6 +960,7 @@ async function capValidateEpics() {
       found.add(epic);
       log(`📈 Capital epic OK: ${CAP_EPIC_TO_SYM[epic] || '?'} = ${epic} "${m.instrument.name || ''}" (${m.snapshot?.marketStatus || '?'})`);
     }
+    if (CAP_TEST_ALWAYS_ALL) log('🧪 Capital.com TEST MODE: all instruments stay subscribed (prices + candles) — bandwidth test');
     for (const epic of epics) if (!found.has(epic)) { capBadEpics.add(epic); warn(`📈 Capital epic NOT FOUND: ${CAP_EPIC_TO_SYM[epic]} = ${epic} — skipped`); }
   } catch (e) { warn(`capValidateEpics: ${e.message}`); }
 }
