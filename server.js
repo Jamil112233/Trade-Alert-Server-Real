@@ -852,7 +852,7 @@ let capWs = null;
 const CAP_PAIRS = {
   XAU:    { epic: 'GOLD' },        XAG:    { epic: 'SILVER' },
   USOIL:  { epic: 'OIL_CRUDE' },   UKOIL:  { epic: 'OIL_BRENT' },
-  DE40:   { epic: 'GERMANY40' },   UK100:  { epic: 'UK100' },     JP225:  { epic: 'JAPAN225' },
+  DE40:   { epic: 'DE40' },   UK100:  { epic: 'UK100' },     JP225:  { epic: 'J225' },
   EURGBP: { epic: 'EURGBP' },      AUDJPY: { epic: 'AUDJPY' },    USDINR: { epic: 'USDINR' },
 };
 const CAP_EPIC_TO_SYM = {};
