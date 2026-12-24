@@ -89,6 +89,21 @@ module.exports = function createBilling(d) {
              eligible: !has && taken < FOUNDER_LIMIT };
   }
 
+  /** For the admin: every account that took a Founder slot, with its current subscription state. */
+  async function founderList() {
+    const map = await founderMap(true);
+    const out = [];
+    for (const uid of Object.keys(map)) {
+      const rec = await d.rtdbGet(`billing/${uid}`);
+      const r = (rec && !bad(rec) && typeof rec === 'object') ? rec : {};
+      out.push({ uid, at: (map[uid] && map[uid].at) || 0, basePlanId: (map[uid] && map[uid].basePlanId) || '',
+                 pro: !!r.pro, state: r.state || '', expiryMs: r.expiryMs || 0 });
+    }
+    out.sort((a, b) => a.at - b.at);
+    const taken = out.length;
+    return { limit: FOUNDER_LIMIT, taken, left: Math.max(0, FOUNDER_LIMIT - taken), founders: out };
+  }
+
   // ── Apply a Google subscription state to an account ─────────────────────
   async function apply(uid, token, sub, source) {
     const s = interpret(sub);
@@ -116,7 +131,9 @@ module.exports = function createBilling(d) {
         const w = await d.rtdbSet(`billing_founders/${uid}`, { at: now(), basePlanId: s.basePlanId });
         if (bad(w)) throw new Error('founder write failed');
         founderCache.at = 0;
-        log(`Billing: Founder slot taken by ${uid} (${Object.keys(map).length + 1}/${FOUNDER_LIMIT})`);
+        const taken = Object.keys(map).length + 1;
+        log(`Billing: Founder slot taken by ${uid} (${taken}/${FOUNDER_LIMIT})${taken > FOUNDER_LIMIT ? ' — OVER THE LIMIT (bought while the offer was ending)' : ''}`);
+        try { if (typeof d.onFounderSlot === 'function') Promise.resolve(d.onFounderSlot({ uid, taken, limit: FOUNDER_LIMIT, basePlanId: s.basePlanId })).catch(() => {}); } catch (e) {}
       }
     }
 
@@ -263,5 +280,5 @@ module.exports = function createBilling(d) {
     }
   }
 
-  return { handleRequest, sweep, interpret, apply, founderStatus, statusOf, handleVerify, handleRtdn, _sha: sha };
+  return { handleRequest, sweep, interpret, apply, founderStatus, founderList, statusOf, handleVerify, handleRtdn, _sha: sha };
 };

@@ -3417,6 +3417,16 @@ function startHealthServer() {
   const port = process.env.PORT || 3000;
   http.createServer((req, res) => {
     if (voiceHandleRequest(req, res)) return;   // VOICE-FEATURE
+    if ((req.url || '') === '/admin/founders') {                       // FOUNDER OFFER monitor (admin secret)
+      if (!process.env.ADMIN_PANEL_SECRET || req.headers['x-admin-secret'] !== process.env.ADMIN_PANEL_SECRET) {
+        res.writeHead(401, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: 'unauthorized' })); return;
+      }
+      billing.founderList().then(async r => {
+        for (const f of r.founders) f.email = await founderEmailOf(f.uid);
+        res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(r));
+      }).catch(e => { res.writeHead(500, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: e.message })); });
+      return;
+    }
     if (billing.handleRequest(req, res)) return;   // SUBSCRIPTIONS
     if (comboHandleRequest(req, res)) return;      // COMBO ALERTS
     if (priceStreamHandleRequest(req, res)) return; // PRICE-STREAM
@@ -5435,11 +5445,31 @@ function playRequest(method, path, bodyObj) {
     req.end();
   }));
 }
+/** Founder offer monitor: e-mails the developer each time a slot is taken, and when the last one goes. */
+async function founderEmailOf(uid) {
+  try {
+    const r = await firestoreGet(`users/${uid}`);
+    return (r && r.fields && r.fields.email && r.fields.email.stringValue) || '';
+  } catch (e) { return ''; }
+}
+async function founderSlotNotify({ uid, taken, limit, basePlanId }) {
+  const email = await founderEmailOf(uid);
+  const full = taken >= limit;
+  const subject = full ? `Founder offer: ALL ${limit} slots taken` : `Founder offer: slot ${taken}/${limit} taken`;
+  const lines = [
+    `Founder slot ${taken} of ${limit} was taken by ${email || uid} (${basePlanId}).`,
+    full ? `All slots are gone. The app already stopped showing the Founder offer. To stop it completely, deactivate the founder-monthly and founder-yearly base plans in Play Console.`
+         : `${limit - taken} slot${limit - taken === 1 ? '' : 's'} left.`
+  ];
+  if (taken > limit) lines.push(`This purchase went over the limit (it was bought while the offer was ending). It is honored, since Google already charged the Founder price.`);
+  await sendBrevoMail({ to: DEV_EMAIL, subject, text: lines.join('\n\n'), html: lines.map(l => `<p>${l}</p>`).join('') });
+}
 const billing = require('./billing.js')({
   packageName: process.env.PLAY_PACKAGE || 'com.dreamlabs.tradealert',
   productId:   process.env.PLAY_PRODUCT_ID || 'pro',
   founderLimit: parseInt(process.env.FOUNDER_LIMIT || '10', 10) || 10,
   log, warn, rtdbGet, rtdbSet, rtdbDelete, playRequest,
+  onFounderSlot: founderSlotNotify,
   verifyToken: voiceVerifyToken,
   enabled:    () => !!process.env.PLAY_SERVICE_ACCOUNT,
   rtdnSecret: () => process.env.BILLING_RTDN_SECRET || '',
