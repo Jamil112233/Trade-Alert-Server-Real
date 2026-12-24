@@ -24,6 +24,27 @@ module.exports = function createBilling(d) {
   const PRODUCT_ID    = d.productId   || 'pro';
   const FOUNDER_LIMIT = d.founderLimit > 0 ? d.founderLimit : 10;
   const FOUNDER_PREFIX = 'founder';
+
+  // ── Time-limited sales (first billing period only, new subscribers) ─────────────────────────────────
+  // The discount itself is a Play Console offer with ID starting "sale" on the monthly and yearly base plans (Play decides who
+  // is new). These windows decide WHEN the app shows it. The app evaluates them in the user's LOCAL time, using the server clock
+  // so a wrong phone clock changes nothing. A window runs from "from" 00:00 up to (not including) "to" 00:00, every year.
+  const CAMPAIGNS = [
+    { id: 'newyear', name: 'New Year offer', percent: 20, fromM: 12, fromD: 25, toM: 1,  toD: 2  },   // 25 Dec 00:00 -> 2 Jan 00:00
+    { id: 'july',    name: 'Summer offer',   percent: 20, fromM: 7,  fromD: 6,  toM: 7,  toD: 13 },   //  6 Jul 00:00 -> 13 Jul 00:00
+  ];
+  function campaignOnDate(c, month, day) {                         // month 1-12
+    const md = month * 100 + day, from = c.fromM * 100 + c.fromD, to = c.toM * 100 + c.toD;
+    return from <= to ? (md >= from && md < to) : (md >= from || md < to);   // a window may wrap over New Year
+  }
+  /** Is any campaign running somewhere on Earth at this instant (UTC-12 .. UTC+14)? Used only to flag odd purchases in the log. */
+  function campaignRunningAnywhere(ms) {
+    for (const off of [-12, 0, 14]) {
+      const t = new Date(ms + off * 3600000);
+      for (const c of CAMPAIGNS) if (campaignOnDate(c, t.getUTCMonth() + 1, t.getUTCDate())) return true;
+    }
+    return false;
+  }
   const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/;
   const now = d.now || (() => Date.now());
   const log = d.log || (() => {}), warn = d.warn || (() => {});
@@ -47,6 +68,7 @@ module.exports = function createBilling(d) {
       state, expiryMs, pro,
       productId: line.productId || '',
       basePlanId: offer.basePlanId || '',
+      offerId: offer.offerId || '',
       ackPending: sub.acknowledgementState === 'ACKNOWLEDGEMENT_STATE_PENDING',
       obfuscatedUid: (sub.externalAccountIdentifiers && sub.externalAccountIdentifiers.obfuscatedExternalAccountId) || '',
       linked: sub.linkedPurchaseToken || '',
@@ -104,6 +126,11 @@ module.exports = function createBilling(d) {
     return { limit: FOUNDER_LIMIT, taken, left: Math.max(0, FOUNDER_LIMIT - taken), founders: out };
   }
 
+  /** What the app needs to decide whether a sale is running for this user (the app checks the dates in its own local time). */
+  function offerStatus() {
+    return { serverNow: now(), campaigns: CAMPAIGNS };
+  }
+
   // ── Apply a Google subscription state to an account ─────────────────────
   async function apply(uid, token, sub, source) {
     const s = interpret(sub);
@@ -119,12 +146,16 @@ module.exports = function createBilling(d) {
     let ackDone = !s.ackPending;
     if (s.ackPending && s.pro) ackDone = await acknowledge(token, s.productId);
 
-    const rec = { token, tokenHash, productId: s.productId, basePlanId: s.basePlanId, state: s.state,
+    const rec = { token, tokenHash, productId: s.productId, basePlanId: s.basePlanId, offerId: s.offerId, state: s.state,
                   expiryMs: s.expiryMs, pro: s.pro, founder, ackDone, updatedAt: now() };
     const w1 = await d.rtdbSet(`billingTokens/${tokenHash}`, uid);
     const w2 = await d.rtdbSet(`billing/${uid}`, rec);
     if (bad(w1) || bad(w2)) throw new Error('billing write failed');
 
+    if (s.offerId && s.completed && (!prevRec || prevRec.token !== token)) {
+      log(`Billing: ${uid} bought with offer "${s.offerId}" (${s.basePlanId})`);
+      if (s.offerId.startsWith('sale') && !campaignRunningAnywhere(now())) warn(`Billing: sale offer "${s.offerId}" bought by ${uid} while no campaign is running (honored: Google already charged it)`);
+    }
     if (founder && s.completed) {
       const map = await founderMap(true);
       if (!map[uid]) {
@@ -249,6 +280,7 @@ module.exports = function createBilling(d) {
         return send(c, o);
       }
       if (path === '/billing/founder' && req.method === 'GET') return send(200, await founderStatus(uid));
+      if (path === '/billing/offer'   && req.method === 'GET') return send(200, offerStatus());
       if (path === '/billing/status'  && req.method === 'GET') return send(200, await statusOf(uid));
       return send(404, { error: 'not found' });
     })().catch(e => { warn(`Billing request error: ${e.message}`); try { send(500, { error: 'server error' }); } catch (_) {} });
@@ -280,5 +312,5 @@ module.exports = function createBilling(d) {
     }
   }
 
-  return { handleRequest, sweep, interpret, apply, founderStatus, founderList, statusOf, handleVerify, handleRtdn, _sha: sha };
+  return { handleRequest, sweep, interpret, apply, founderStatus, founderList, offerStatus, campaignOnDate: (c, m, d) => campaignOnDate(c, m, d), _campaigns: CAMPAIGNS, statusOf, handleVerify, handleRtdn, _sha: sha };
 };
