@@ -5462,7 +5462,12 @@ async function founderSlotNotify({ uid, taken, limit, basePlanId }) {
          : `${limit - taken} slot${limit - taken === 1 ? '' : 's'} left.`
   ];
   if (taken > limit) lines.push(`This purchase went over the limit (it was bought while the offer was ending). It is honored, since Google already charged the Founder price.`);
-  await sendBrevoMail({ to: DEV_EMAIL, subject, text: lines.join('\n\n'), html: lines.map(l => `<p>${l}</p>`).join('') });
+  const mail = { to: DEV_EMAIL, subject, text: lines.join('\n\n'), html: lines.map(l => `<p>${l}</p>`).join('') };
+  for (const waitMs of [0, 15000, 60000, 180000]) {                  // Brevo sometimes times out (522): try again a few times
+    if (waitMs) await new Promise(r => setTimeout(r, waitMs));
+    if (await sendBrevoMail(mail)) { log(`Founder offer e-mail sent: ${subject}`); return; }
+  }
+  warn(`Founder offer e-mail could NOT be sent after 4 tries: ${subject}`);
 }
 const billing = require('./billing.js')({
   packageName: process.env.PLAY_PACKAGE || 'com.dreamlabs.tradealert',
