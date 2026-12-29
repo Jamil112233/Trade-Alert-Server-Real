@@ -3428,6 +3428,7 @@ function startHealthServer() {
       return;
     }
     if (billing.handleRequest(req, res)) return;   // SUBSCRIPTIONS
+    if (emailOtp.handleRequest(req, res)) return;  // EMAIL OTP (new e-mail/password accounts)
     if (comboHandleRequest(req, res)) return;      // COMBO ALERTS
     if (priceStreamHandleRequest(req, res)) return; // PRICE-STREAM
     // Test email endpoint — hit this URL in browser to verify email alerts work
@@ -5478,6 +5479,11 @@ const billing = require('./billing.js')({
   verifyToken: voiceVerifyToken,
   enabled:    () => !!process.env.PLAY_SERVICE_ACCOUNT,
   rtdnSecret: () => process.env.BILLING_RTDN_SECRET || '',
+});
+const emailOtp = require('./emailotp.js')({
+  log, warn, rtdbGet, rtdbSet, rtdbDelete, fetchJson, getAccessToken,
+  sendMail: sendBrevoMail,
+  projectId: FIREBASE_PROJECT_ID,
 });
 function startBilling() {
   if (!process.env.PLAY_SERVICE_ACCOUNT) { log('💳 Subscriptions: OFF (PLAY_SERVICE_ACCOUNT not set)'); return; }
