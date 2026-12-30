@@ -1913,6 +1913,51 @@ async function getLayoutName(userId, layoutId) {
   }
 }
 
+// ── Admin panel: full details of a trigger, by kind of alert (typed Firestore fields) ─────────────
+// Added on top of the base trigger record (userId, pair, targetPrice, candleClose, alertKind, layout, triggerTime...).
+// Old keys are untouched, so the existing panel keeps working. kind = price | indicator | combo | dual | setup
+function adminKindOf(a) {
+  if (a.alertKind === 'combo') return 'combo';
+  if (a.alertKind === 'indicator') return 'indicator';
+  if (a.dual === true || a.dual === 'true') return 'dual';
+  if (a.setup === true || a.setup === 'true') return 'setup';
+  return 'price';
+}
+function adminTriggerExtra(a, opts) {
+  opts = opts || {};
+  const S = v => ({ stringValue: String(v == null ? '' : v) });
+  const D = v => ({ doubleValue: Number(v) || 0 });
+  const I = v => ({ integerValue: String(parseInt(v, 10) || 0) });
+  const B = v => ({ booleanValue: !!v });
+  const kind = adminKindOf(a);
+  const f = {
+    kind:      S(kind),
+    alertType: S(a.alarm === true ? 'alarm' : 'notification'),
+    hitType:   S(a.candleClose ? 'candle_close' : 'instant'),
+    voice:     B(a.voiceAlarm === true || a.voiceAlarm === 'true'),
+  };
+  if (a.candleClose || kind === 'indicator') f.timeframe = S(a.timeframe || '');
+  if (kind === 'indicator') {
+    f.indicatorType = S(a.indicatorType); f.indicatorMode = S(a.indicatorMode);
+    f.indicatorPeriod = I(a.indicatorPeriod); f.indicatorPeriod2 = I(a.indicatorPeriod2);
+    f.indicatorTarget = D(a.indicatorTarget);
+  } else if (kind === 'combo') {
+    let n = 0, txt = '';
+    try { n = (comboParse(a) || []).length; txt = comboText(a); } catch (e) {}
+    f.comboCount = I(n); f.comboText = S(txt);
+  } else if (kind === 'dual') {
+    f.targetAbove = D(a.targetAbove); f.targetBelow = D(a.targetBelow);
+    if (opts.dualSide) f.dualSide = S(opts.dualSide);                        // which target was hit: 'above' | 'below'
+    if (a._dualStage) f.dualStage = S(a._dualStage);                          // 'partial' | 'final'
+  } else if (kind === 'setup') {
+    f.setupSide = S(a.setupSide === 'sell' ? 'sell' : 'buy');
+    f.setupEntry = D(a.setupEntry); f.setupTp = D(a.setupTp); f.setupSl = D(a.setupSl);
+    f.setupStage = S(opts.setupStage || a._setupStage || '');                 // 'entry' | 'tp' | 'sl'
+    if (a.setupResult) f.setupResult = S(a.setupResult);
+  }
+  return f;
+}
+
 async function processTriggeredAlert(alert, hitPrice) {
   const alertId = alert.id;
   const userId  = alert.userId;
@@ -2017,6 +2062,7 @@ async function processTriggeredAlert(alert, hitPrice) {
       layoutId:    { stringValue: alert.layout || 'main' },
       layout:      { stringValue: await getLayoutName(userId, alert.layout || 'main') },
       triggerTime: { stringValue: pkTimeFull(hitTime) },
+      ...adminTriggerExtra(alert),
     };
     const res4 = await fetchJson(
       `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents:commit`,
@@ -2140,6 +2186,7 @@ async function processDualPartial(alert, side, price) {
       layoutId:    { stringValue: alert.layout || 'main' },
       layout:      { stringValue: await getLayoutName(userId, alert.layout || 'main') },
       triggerTime: { stringValue: pkTimeFull(hitTime) },
+      ...adminTriggerExtra(view, { dualSide: side }),
     };
     const res = await fetchJson(
       `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents:commit`,
@@ -2288,6 +2335,36 @@ async function processSetupEntry(alert, price) {
   });
   await withVerifiedRetry(`Firestore active_alerts update (setup ${alertId})`,
     () => updateActiveAlertFirestoreField(userId, alertId, { setupEntered: at }));
+  // admin panel: the entry is a trigger event too (setupStage = 'entry'); TP / SL are logged by processTriggeredAlert
+  await withVerifiedRetry(`Admin panel trigger log (setup entry ${alertId})`, async () => {
+    const token   = await getAccessToken();
+    const dateDoc = pkDateOnly(at);
+    const key     = `${alertId}_entry`;
+    const docPath = `projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents/admin_panel/${dateDoc}/alerts/alerts_trigger`;
+    const f = {
+      userId:      { stringValue: String(userId || '') },
+      pair:        { stringValue: String(alert.pairSymbol || '') },
+      targetPrice: { doubleValue: Number(setupLevel(alert, 'entry')) || 0 },
+      candleClose: { booleanValue: !!alert.candleClose },
+      alertKind:   { stringValue: 'price' },
+      layoutId:    { stringValue: alert.layout || 'main' },
+      layout:      { stringValue: await getLayoutName(userId, alert.layout || 'main') },
+      triggerTime: { stringValue: pkTimeFull(at) },
+      ...adminTriggerExtra(alert, { setupStage: 'entry' }),
+    };
+    const res = await fetchJson(
+      `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents:commit`,
+      {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${token}` },
+        body: JSON.stringify({ writes: [{
+          update: { name: docPath, fields: { [key]: { mapValue: { fields: f } } } },
+          updateMask: { fieldPaths: ['`' + key + '`'] }
+        }] })
+      });
+    return !res?.error;
+  }, 1);
+
   await withVerifiedRetry(`FCM send (setup entry ${alertId})`, async () => {
     try { await sendFCM(userId, setupView(alert, 'entry'), price); return true; }
     catch (e) { warn(`  sendFCM threw: ${e.message}`); return false; }
@@ -3095,6 +3172,7 @@ async function processRepeatingTrigger(alert, hitPrice, crossSide, hitTarget) {
       layoutId:        { stringValue: alert.layout || 'main' },
       layout:          { stringValue: await getLayoutName(userId, alert.layout || 'main') },
       triggerTime:     { stringValue: pkTimeFull(hitTime) },
+      ...adminTriggerExtra(alert),
     };
     const res = await fetchJson(
       `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents:commit`,
