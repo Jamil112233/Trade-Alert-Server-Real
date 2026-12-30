@@ -3508,6 +3508,7 @@ function startHealthServer() {
     if (billing.handleRequest(req, res)) return;   // SUBSCRIPTIONS
     if (emailOtp.handleRequest(req, res)) return;  // EMAIL OTP (new e-mail/password accounts)
     if (comboHandleRequest(req, res)) return;      // COMBO ALERTS
+    if (logHandleRoute(req, res)) return;          // ACTIVITY LOGS (R2)
     if (priceStreamHandleRequest(req, res)) return; // PRICE-STREAM
     // Test email endpoint — hit this URL in browser to verify email alerts work
     if (req.url === '/test-email') {
@@ -4635,6 +4636,104 @@ function comboHandleRequest(req, res) {
   return true;
 }
 
+// ── ACTIVITY LOGS → Cloudflare R2 ────────────────────────────────────────────
+// POST /logs/upload-url {date:'yyyy-MM-dd', size}  (Firebase ID token) → one-time presigned PUT link (10 min) for logs/{uid}/{date}.log.gz
+// Daily: ~00:10 Pakistan time ONE data message goes to FCM topic "daily_logs" ({type:LOG_UPLOAD}); the app then asks for links only for days it really has.
+// POST /logs/request {uid,from,to} + header x-admin-key (env LOG_ADMIN_KEY) → pushes {type:LOG_REQUEST} to one user (admin on-demand, last 7 days).
+// Uses the same R2_* env vars as voice. Nothing is stored in Firestore/RTDB per upload.
+const LOG_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const logRate = new Map();
+function pkIsoDate(ms) {
+  const p = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Karachi', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(ms));
+  return p; // en-CA → yyyy-MM-dd
+}
+function logR2Ready() { const e = process.env; return !!(e.R2_ACCOUNT_ID && e.R2_ACCESS_KEY_ID && e.R2_SECRET_ACCESS_KEY && e.R2_BUCKET); }
+function logPresignPut(key, expires = 600) {
+  const e = process.env;
+  const host = `${e.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`;
+  const uri = '/' + e.R2_BUCKET + '/' + key.split('/').map(encodeURIComponent).join('/');
+  const amzDate = new Date().toISOString().replace(/[:-]|\.\d{3}/g, '');
+  const scope = `${amzDate.slice(0, 8)}/auto/s3/aws4_request`;
+  const q = {
+    'X-Amz-Algorithm': 'AWS4-HMAC-SHA256',
+    'X-Amz-Credential': `${e.R2_ACCESS_KEY_ID}/${scope}`,
+    'X-Amz-Date': amzDate,
+    'X-Amz-Expires': String(expires),
+    'X-Amz-SignedHeaders': 'host',
+  };
+  const enc = s => encodeURIComponent(s).replace(/[!'()*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+  const query = Object.keys(q).sort().map(k => `${enc(k)}=${enc(q[k])}`).join('&');
+  const { signature } = awsV4Sign({ method: 'PUT', uri, query, headers: { host }, payloadHash: 'UNSIGNED-PAYLOAD',
+    amzDate, region: 'auto', service: 's3', secret: e.R2_SECRET_ACCESS_KEY, accessKey: e.R2_ACCESS_KEY_ID });
+  return `https://${host}${uri}?${query}&X-Amz-Signature=${signature}`;
+}
+async function logHandleUploadUrl(req, res) {
+  const send = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
+  const uid = await voiceVerifyToken((String(req.headers.authorization || '').match(/^Bearer (.+)$/) || [])[1]);
+  if (!uid) return send(401, { error: 'unauthorized' });
+  if (!logR2Ready()) return send(503, { error: 'not_configured' });
+  let body = ''; for await (const ch of req) { body += ch; if (body.length > 2000) return send(413, { error: 'too big' }); }
+  let j; try { j = JSON.parse(body); } catch (e) { return send(400, { error: 'bad json' }); }
+  const date = String(j.date || ''), size = Number(j.size) || 0;
+  if (!LOG_DATE_RE.test(date)) return send(400, { error: 'bad_date' });
+  const now = Date.now(), today = pkIsoDate(now), oldest = pkIsoDate(now - 9 * 86400000);
+  if (date > today || date < oldest) return send(400, { error: 'date_out_of_range' });
+  if (size <= 0 || size > 2 * 1024 * 1024) return send(400, { error: 'bad_size' });
+  const arr = (logRate.get(uid) || []).filter(t => now - t < 3600000);
+  if (arr.length >= 20) { logRate.set(uid, arr); return send(429, { error: 'too_many' }); }
+  arr.push(now); logRate.set(uid, arr);
+  send(200, { ok: true, url: logPresignPut(`logs/${uid}/${date}.log.gz`, 600), expiresIn: 600 });
+}
+async function logFcmSend(message) {
+  const token = await getAccessToken();
+  return fetchJson(`https://fcm.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/messages:send`,
+    { method: 'POST', headers: { 'Authorization': `Bearer ${token}` }, body: JSON.stringify({ message }) });
+}
+async function logHandleRequest2(req, res) {   // admin on-demand
+  const send = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
+  const key = process.env.LOG_ADMIN_KEY;
+  if (!key) return send(503, { error: 'not_configured' });
+  const got = String(req.headers['x-admin-key'] || '');
+  const a = Buffer.from(got), b = Buffer.from(key);
+  if (a.length !== b.length || !require('crypto').timingSafeEqual(a, b)) return send(401, { error: 'unauthorized' });
+  let body = ''; for await (const ch of req) { body += ch; if (body.length > 2000) return send(413, { error: 'too big' }); }
+  let j; try { j = JSON.parse(body); } catch (e) { return send(400, { error: 'bad json' }); }
+  const uid = String(j.uid || ''), from = String(j.from || ''), to = String(j.to || j.from || '');
+  if (!VOICE_SAFE_ID.test(uid) || !LOG_DATE_RE.test(from) || !LOG_DATE_RE.test(to) || from > to) return send(400, { error: 'bad_input' });
+  const t = await getAccessToken();
+  const doc = await fetchJson(`https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents/users/${uid}`,
+    { headers: { 'Authorization': `Bearer ${t}` } });
+  const fcmToken = doc?.fields?.fcmToken?.stringValue;
+  if (!fcmToken) return send(404, { error: 'no_device' });
+  const r = await logFcmSend({ token: fcmToken, data: { type: 'LOG_REQUEST', from, to }, android: { priority: 'high' } });
+  send(r?.name ? 200 : 502, { ok: !!r?.name });
+}
+function logHandleRoute(req, res) {
+  const u = String(req.url || '').split('?')[0];
+  if (req.method !== 'POST') return false;
+  if (u === '/logs/upload-url') { logHandleUploadUrl(req, res).catch(e => { warn(`log url error: ${e.message}`); try { res.writeHead(500); res.end('{}'); } catch (_) {} }); return true; }
+  if (u === '/logs/request')    { logHandleRequest2(req, res).catch(e => { warn(`log request error: ${e.message}`); try { res.writeHead(500); res.end('{}'); } catch (_) {} }); return true; }
+  return false;
+}
+// Daily broadcast guard lives in RTDB meta/logBroadcastDate so restarts never double-send.
+let logBroadcastBusy = false;
+async function logDailyTick() {
+  if (logBroadcastBusy) return;
+  const now = Date.now(), today = pkIsoDate(now);
+  const hm = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Karachi', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(now));
+  if (hm < '00:10') return;
+  logBroadcastBusy = true;
+  try {
+    const done = await rtdbGet('meta/logBroadcastDate');
+    if (done === today) return;
+    await rtdbSet('meta/logBroadcastDate', today);
+    const r = await logFcmSend({ topic: 'daily_logs', data: { type: 'LOG_UPLOAD', day: today }, android: { priority: 'high' } });
+    log(`📤 daily log broadcast ${today}: ${r?.name || JSON.stringify(r)}`);
+  } catch (e) { warn(`logDailyTick: ${e.message}`); }
+  finally { logBroadcastBusy = false; }
+}
+function startLogBroadcast() { setTimeout(logDailyTick, 20000); setInterval(logDailyTick, 60000); }
+
 // ════════════════════════════════════════════════════════════════════════════
 // SECTION 13 — VOICE ALARM  (VOICE-FEATURE)
 // Spoken alarm: when an Alarm-type price alert has voiceAlarm=true, the server writes a sentence
@@ -5585,6 +5684,7 @@ async function main() {
 
   startHealthServer();
   startBilling();
+  startLogBroadcast();
   startRtdbListener();
   startPlansStream();
 
