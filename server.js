@@ -4708,10 +4708,34 @@ async function logHandleRequest2(req, res) {   // admin on-demand
   const r = await logFcmSend({ token: fcmToken, data: { type: 'LOG_REQUEST', from, to }, android: { priority: 'high' } });
   send(r?.name ? 200 : 502, { ok: !!r?.name });
 }
+// TEST (app button): after 60 s push LOG_REQUEST (last 7 days incl. today) to the calling user's own device.
+const logTestRate = new Map();
+async function logHandleTest(req, res) {
+  const send = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
+  const uid = await voiceVerifyToken((String(req.headers.authorization || '').match(/^Bearer (.+)$/) || [])[1]);
+  if (!uid) return send(401, { error: 'unauthorized' });
+  const now = Date.now();
+  if (now - (logTestRate.get(uid) || 0) < 90000) return send(429, { error: 'wait' });
+  logTestRate.set(uid, now);
+  send(200, { ok: true, sendsIn: 60 });
+  setTimeout(async () => {
+    try {
+      const t = await getAccessToken();
+      const doc = await fetchJson(`https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents/users/${uid}`,
+        { headers: { 'Authorization': `Bearer ${t}` } });
+      const fcmToken = doc?.fields?.fcmToken?.stringValue;
+      if (!fcmToken) return warn(`log test: no FCM token for ${uid}`);
+      const n = Date.now();
+      const r = await logFcmSend({ token: fcmToken, data: { type: 'LOG_REQUEST', from: pkIsoDate(n - 6 * 86400000), to: pkIsoDate(n) }, android: { priority: 'high' } });
+      log(`📤 log test sent to ${uid}: ${r?.name || JSON.stringify(r)}`);
+    } catch (e) { warn(`log test: ${e.message}`); }
+  }, 60000);
+}
 function logHandleRoute(req, res) {
   const u = String(req.url || '').split('?')[0];
   if (req.method !== 'POST') return false;
   if (u === '/logs/upload-url') { logHandleUploadUrl(req, res).catch(e => { warn(`log url error: ${e.message}`); try { res.writeHead(500); res.end('{}'); } catch (_) {} }); return true; }
+  if (u === '/logs/test')       { logHandleTest(req, res).catch(e => { warn(`log test error: ${e.message}`); try { res.writeHead(500); res.end('{}'); } catch (_) {} }); return true; }
   if (u === '/logs/request')    { logHandleRequest2(req, res).catch(e => { warn(`log request error: ${e.message}`); try { res.writeHead(500); res.end('{}'); } catch (_) {} }); return true; }
   return false;
 }
