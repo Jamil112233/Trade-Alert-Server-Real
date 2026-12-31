@@ -4639,7 +4639,7 @@ function comboHandleRequest(req, res) {
 // ── ACTIVITY LOGS → Cloudflare R2 ────────────────────────────────────────────
 // POST /logs/upload-url {date:'yyyy-MM-dd', size}  (Firebase ID token) → one-time presigned PUT link (10 min) for logs/{uid}/{date}.log.gz
 // Daily: ~00:10 Pakistan time ONE data message goes to FCM topic "daily_logs" ({type:LOG_UPLOAD}); the app then asks for links only for days it really has.
-// POST /logs/request {uid,from,to} + header x-admin-key (env LOG_ADMIN_KEY) → pushes {type:LOG_REQUEST} to one user (admin on-demand, last 7 days).
+// POST /logs/request {uid,from,to} + header x-admin-key (env LOG_ADMIN_KEY) → pushes {type:LOG_REQUEST,dayFrom,dayTo} to one user (admin on-demand, last 7 days).
 // Uses the same R2_* env vars as voice. Nothing is stored in Firestore/RTDB per upload.
 const LOG_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const logRate = new Map();
@@ -4705,7 +4705,7 @@ async function logHandleRequest2(req, res) {   // admin on-demand
     { headers: { 'Authorization': `Bearer ${t}` } });
   const fcmToken = doc?.fields?.fcmToken?.stringValue;
   if (!fcmToken) return send(404, { error: 'no_device' });
-  const r = await logFcmSend({ token: fcmToken, data: { type: 'LOG_REQUEST', from, to }, android: { priority: 'high' } });
+  const r = await logFcmSend({ token: fcmToken, data: { type: 'LOG_REQUEST', dayFrom: from, dayTo: to }, android: { priority: 'high' } });
   send(r?.name ? 200 : 502, { ok: !!r?.name });
 }
 // TEST (app button): after 60 s push LOG_REQUEST (last 7 days incl. today) to the calling user's own device.
@@ -4726,7 +4726,7 @@ async function logHandleTest(req, res) {
       const fcmToken = doc?.fields?.fcmToken?.stringValue;
       if (!fcmToken) return warn(`log test: no FCM token for ${uid}`);
       const n = Date.now();
-      const r = await logFcmSend({ token: fcmToken, data: { type: 'LOG_REQUEST', from: pkIsoDate(n - 6 * 86400000), to: pkIsoDate(n) }, android: { priority: 'high' } });
+      const r = await logFcmSend({ token: fcmToken, data: { type: 'LOG_REQUEST', dayFrom: pkIsoDate(n - 6 * 86400000), dayTo: pkIsoDate(n) }, android: { priority: 'high' } });
       log(`📤 log test sent to ${uid}: ${r?.name || JSON.stringify(r)}`);
     } catch (e) { warn(`log test: ${e.message}`); }
   }, 60000);
