@@ -2404,7 +2404,7 @@ const trialUserChain = new Map();   // userId -> promise (one decision at a time
 function voiceProBlocked(a) {
   if (typeof VOICE_PRO_ENFORCE === 'undefined' || !VOICE_PRO_ENFORCE || typeof userIsPro !== 'function') return false;
   if (!a || !(a.voiceAlarm === true || a.voiceAlarm === 'true') || a.alarm !== true) return false;
-  return userIsPro(String(a.userId)) === false;
+  return userHas(String(a.userId), 'voice') === false;
 }
 
 /** May this paid-feature alert (indicator / trade setup) be monitored? */
@@ -2517,7 +2517,7 @@ async function trialWriteUsage(email, userId, featKey, count) {
 async function trialDecide(alert, featKey) {
   const feat = TRIAL_FEATURES[featKey];
   const userId = alert.userId, alertId = alert.id;
-  if (await readPlanPro(userId)) { trialDecisions.set(alertId, { ok: true, pro: true }); return; }
+  if (await readEffPro(userId, roleFeatureOf(alert))) { trialDecisions.set(alertId, { ok: true, pro: true }); return; }
   const u = await trialReadUser(userId, featKey);
   const email = await trialEmailOf(userId, u.docEmail);
   const usage = email ? await trialReadUsage(email, featKey) : { count: 0 };   // throws on a read error → retried, never guessed
@@ -2586,7 +2586,7 @@ function activeRecompute() {
   const byAge = (x, y) => ((+x.createdAt || 0) - (+y.createdAt || 0)) || String(x.id).localeCompare(String(y.id));
   for (const [uid, list] of byUser) {
     if (list.length <= ACTIVE_LIMIT && list.filter(isRep).length <= REPEAT_LIMIT) continue;
-    if ((typeof userIsPro === 'function' ? userIsPro(uid) : null) !== false) continue;   // Pro or unknown: no limit
+    if ((typeof userHas === 'function' ? userHas(uid, 'maxalerts') : null) !== false) continue;   // Pro / role with this feature / unknown: no limit
     const marked = (typeof userIsProApp === 'function' ? userIsProApp(uid) : null) === true;
     if (marked) {
       // User runs the Pro app (marker written at app open): the limit covers OLD Beta alerts too.
@@ -2639,7 +2639,7 @@ function dailyIsRecent(a) {
 async function dailyProfile(userId) {
   const c = dailyProfileCache.get(userId);
   if (c && Date.now() - c.at < (c.limited ? 300000 : 900000)) return c;
-  const pro = await readPlanPro(userId);
+  const pro = await readEffPro(userId, 'daily');
   let limited = false, email = '';
   if (!pro) {
     const u = await trialReadUser(userId, 'indicator');
@@ -2724,7 +2724,7 @@ function trialSweep() {
   if (typeof userIsPro === 'function') {
     for (const [id, d] of trialDecisions) {
       const a = activeAlerts[id]; if (!a || !trialFeatureOf(a)) continue;
-      const pro = userIsPro(a.userId);
+      const pro = userHas(a.userId, roleFeatureOf(a));
       if (pro !== null && d.pro !== pro) { trialDecisions.delete(id); dailyDenied.delete(id); }
     }
   }
@@ -2814,14 +2814,14 @@ async function lapseTick(uid, list, pro) {
   const need = list.filter(a => !dl.has(a.id));
   if (need.length) {
     if (now - lapseSeen.get(uid) < LAPSE_CONFIRM_MS) { if (changed) await lapseWrite(uid, dl); return; }
-    if (await readPlanPro(uid)) return;                           // upgraded meanwhile
+    if (await readEffPro(uid, null)) return;                      // upgraded meanwhile
     for (const a of need) { dl.set(a.id, now + LAPSE_GRACE_MS); changed = true; log(`⏳ Plan lapse: ${alertDesc(a)} (${a.id}) user=${uid} — deleted in ${Math.round(LAPSE_GRACE_MS / 3600000 * 10) / 10} h unless the plan returns`); }
   }
   if (changed) await lapseWrite(uid, dl);
   const due = list.filter(a => dl.has(a.id) && now >= dl.get(a.id));
   if (!due.length) return;
   if (!LAPSE_ENFORCE) { log(`(log only) ${due.length} plan-lapse alert(s) would be deleted for ${uid}`); return; }
-  if (await readPlanPro(uid)) return;
+  if (await readEffPro(uid, null)) return;
   for (const a of due) { await expireAlert(a, 'plan lapse'); dl.delete(a.id); }
   await lapseWrite(uid, dl);
 }
@@ -3005,7 +3005,7 @@ function notifySweep() {
   for (const uid of uids) {
     if (notifyBusy.has(uid)) continue;
     const st = notifyState.get(uid);
-    const pro = userIsPro(uid);
+    const pro = planIsPro(uid);                                                              // downgrade e-mails follow the PAID plan only (roles never send mail)
     if (pro === null) continue;
     if (st && st.node && st.node.state === 'pro' && pro === true) continue;                 // nothing to do: known Pro
     if (st && !(st.node && st.node.state === 'pro') && pro === false) continue;               // free and never seen on Pro: never mailed
@@ -3509,6 +3509,7 @@ function startHealthServer() {
     if (emailOtp.handleRequest(req, res)) return;  // EMAIL OTP (new e-mail/password accounts)
     if (comboHandleRequest(req, res)) return;      // COMBO ALERTS
     if (logHandleRoute(req, res)) return;          // ACTIVITY LOGS (R2)
+    if (roles.handleRequest(req, res)) return;     // ROLES (admin / insider / trial / custom)
     if (priceStreamHandleRequest(req, res)) return; // PRICE-STREAM
     // Test email endpoint — hit this URL in browser to verify email alerts work
     if (req.url === '/test-email') {
@@ -4964,12 +4965,50 @@ function planPump() {
       .finally(() => { planRunning--; planFetching.delete(uid); planPump(); });
   }
 }
-function userIsPro(uid) {
+function planIsPro(uid) {   // PAID plan only (RTDB plans/{uid}); roles are not part of this
   if (plansLive.ready) return plansLive.map.get(uid) === 'pro';   // live stream: every plan is already in memory (missing = free), no network at all
   const c = planCache.get(uid);
   if (c && Date.now() - c.at < 15000) return c.pro;   // short: a plan change (Pro <-> free) must reach alerts within seconds
   if (!planFetching.has(uid)) { planFetching.add(uid); planQueue.push(uid); planPump(); }
   return c ? c.pro : null;
+}
+/** FULL Pro = paid plan OR an active admin / insider / trial role. true / false / null (unknown yet). */
+function userIsPro(uid) {
+  const p = planIsPro(uid);
+  if (p === true) return true;
+  const r = roles.roleFull(uid);
+  if (r === true) return true;
+  if (p === null || r === null) return null;
+  return false;
+}
+/** One feature (custom roles grant single features): true / false / null (unknown yet). Full Pro always has every feature. */
+function userHas(uid, feat) {
+  const p = planIsPro(uid);
+  if (p === true) return true;
+  const r = roles.roleHas(uid, feat);
+  if (r === true) return true;
+  if (p === null || r === null) return null;
+  return false;
+}
+/** Feature key of an alert for roles: combo / indicator / setup (null = a plain price alert, free for everyone). */
+function roleFeatureOf(a) {
+  if (!a) return null;
+  if (a.alertKind === 'combo') return 'combo';
+  if (a.alertKind === 'indicator') return 'indicator';
+  if (a.setup === true) return 'setup';
+  return null;
+}
+/** Async twin of userHas: fresh plan read + roles (memory). feat null = full Pro only. */
+async function readEffPro(userId, feat) {
+  if (await readPlanPro(userId)) return true;
+  if (feat) { const r = roles.roleHas(userId, feat); if (r !== null) return r; }
+  else { const r = roles.roleFull(userId); if (r !== null) return r; }
+  const v = await rtdbGet(`roles/${userId}`);             // roles stream not loaded yet: read this one user
+  if (v && typeof v === 'object' && !v.error && v.type && (!v.expiresAt || v.expiresAt > Date.now())) {
+    if (['admin', 'insider', 'trial'].includes(v.type)) return true;
+    if (feat && v.type === 'custom') return (Array.isArray(v.features) ? v.features : Object.values(v.features || {})).includes(feat);
+  }
+  return false;
 }
 
 
@@ -5395,7 +5434,7 @@ function voiceReconcile() {
     const have = voiceMeta.get(mk);
     if (have && have.textHash === job.textHash) continue;
     if (voiceInflight.has(mk) || queued.has(mk)) continue;
-    if (VOICE_PRO_ENFORCE && userIsPro(job.uid) !== true) continue;          // Pro feature — nothing generated for free accounts
+    if (VOICE_PRO_ENFORCE && userHas(job.uid, 'voice') !== true) continue;          // Pro feature — nothing generated for free accounts
     const f = voiceFails.get(mk);
     if (f && (f.nextAt > Date.now() || f.n >= VOICE_RETRY_MS.length)) continue;
     voiceQueue.push(job);
@@ -5671,6 +5710,11 @@ async function founderSlotNotify({ uid, taken, limit, basePlanId }) {
   }
   warn(`Founder offer e-mail could NOT be sent after 4 tries: ${subject}`);
 }
+const roles = require('./roles.js')({
+  log, warn, rtdbGet, rtdbSet, rtdbDelete, https, FIREBASE_URL, FIREBASE_SECRET,
+  verifyToken: t => voiceVerifyToken(t),
+  onChange: uid => { try { dailyProfileCache.delete(uid); } catch (e) {} setTimeout(() => { try { voiceReconcile(); } catch (e) {} }, 0); },
+});
 const billing = require('./billing.js')({
   packageName: process.env.PLAY_PACKAGE || 'com.dreamlabs.tradealert',
   productId:   process.env.PLAY_PRODUCT_ID || 'pro',
@@ -5678,6 +5722,7 @@ const billing = require('./billing.js')({
   log, warn, rtdbGet, rtdbSet, rtdbDelete, playRequest,
   onFounderSlot: founderSlotNotify,
   verifyToken: voiceVerifyToken,
+  isAdmin:    uid => roles.isAdmin(uid),
   enabled:    () => !!process.env.PLAY_SERVICE_ACCOUNT,
   rtdnSecret: () => process.env.BILLING_RTDN_SECRET || '',
 });
@@ -5708,6 +5753,7 @@ async function main() {
 
   startHealthServer();
   startBilling();
+  roles.start();
   startLogBroadcast();
   startRtdbListener();
   startPlansStream();
