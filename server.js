@@ -5722,7 +5722,7 @@ const billing = require('./billing.js')({
   log, warn, rtdbGet, rtdbSet, rtdbDelete, playRequest,
   onFounderSlot: founderSlotNotify,
   verifyToken: voiceVerifyToken,
-  isAdmin:    uid => roles.isAdmin(uid),
+  isAdmin:    uid => roles.blocksPurchase(uid),   // admin / insider / running trial role: no purchase
   enabled:    () => !!process.env.PLAY_SERVICE_ACCOUNT,
   rtdnSecret: () => process.env.BILLING_RTDN_SECRET || '',
 });

@@ -222,7 +222,7 @@ module.exports = function createBilling(d) {
   }
 
   async function handleVerify(uid, bodyText) {
-    if (d.isAdmin && d.isAdmin(uid)) return [403, { error: 'admin_no_purchase' }];   // admin accounts cannot subscribe
+    if (d.isAdmin && d.isAdmin(uid)) return [403, { error: 'role_no_purchase' }];   // admin / insider / running trial role: no subscription
     let body; try { body = JSON.parse(bodyText || '{}'); } catch (e) { return [400, { error: 'bad json' }]; }
     const token = String(body.purchaseToken || '');
     if (token.length < 10 || token.length > 2000) return [400, { error: 'bad token' }];

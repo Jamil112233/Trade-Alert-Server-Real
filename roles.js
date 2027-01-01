@@ -4,8 +4,8 @@
  *
  * RTDB  roles/{uid} = { type, features?, expiresAt, assignedAt, note }     (server / admin panel write, the app only reads its own)
  *   type 'admin'   all Pro features, no expiry, cannot buy a subscription
- *   type 'insider' all Pro features, no expiry (tester program)
- *   type 'trial'   all Pro features until expiresAt (REQUIRED). Cannot be changed or removed by hand while running; the server removes it at expiry
+ *   type 'insider' all Pro features, no expiry (tester program), cannot buy a subscription
+ *   type 'trial'   all Pro features until expiresAt (REQUIRED), cannot buy while it runs. Cannot be changed or removed by hand while running; the server removes it at expiry
  *   type 'custom'  only the listed features, expiresAt optional (null = never)
  * features (custom): indicator, setup, combo, voice, daily (no daily creation limit), maxalerts (no max-active / repeating limit), extension (Chrome extension)
  *
@@ -249,5 +249,7 @@ module.exports = function createRoles(d) {
     return true;
   }
 
-  return { start, handleRequest, roleOf, roleFull, roleHas, typeOf, isAdmin: uid => typeOf(uid) === 'admin', ready: () => live.ready, FEATURES };
+  return { start, handleRequest, roleOf, roleFull, roleHas, typeOf, isAdmin: uid => typeOf(uid) === 'admin',
+    /** admin / insider / trial (running): no subscription is sold; a trial can subscribe after it ends */
+    blocksPurchase: uid => { const r = roleOf(uid); return !!r && FULL.has(r.type); }, ready: () => live.ready, FEATURES };
 };
